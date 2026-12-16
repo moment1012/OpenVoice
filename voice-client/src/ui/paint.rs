@@ -397,3 +397,83 @@ pub(super) unsafe extern "system" fn display(
     EndPaint(win, &ps);
     0
 }
+
+#[test]
+#[ignore = "requires a visible Win32 desktop"]
+fn fast_slider_repaints_skipped_pixels() {
+    use windows_sys::Win32::UI::Controls::TB_THUMBTRACK;
+    unsafe {
+        crate::compat::init_dpi();
+        InitCommonControlsEx(&INITCOMMONCONTROLSEX {
+            dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
+            dwICC: ICC_BAR_CLASSES,
+        });
+        let instance = GetModuleHandleW(null());
+        let class = wide("SliderPaintTest");
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(proc),
+            hInstance: instance,
+            lpszClassName: class.as_ptr(),
+            ..Default::default()
+        };
+        assert_ne!(RegisterClassW(&wc), 0);
+        let parent = CreateWindowExW(
+            0,
+            class.as_ptr(),
+            null(),
+            WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN,
+            100,
+            100,
+            340,
+            100,
+            null_mut(),
+            null_mut(),
+            instance,
+            null(),
+        );
+        assert!(!parent.is_null());
+        for (id, width, height) in [(BASE + 1, 256, 25), (INPUT, 204, 28)] {
+            let child = CreateWindowExW(
+                0,
+                wide("msctls_trackbar32").as_ptr(),
+                null(),
+                WS_CHILD | WS_VISIBLE | TBS_NOTICKS,
+                10,
+                10,
+                width,
+                height,
+                parent,
+                id as _,
+                instance,
+                null(),
+            );
+            assert!(!child.is_null());
+            SendMessageW(child, TBM_SETRANGEMAX, 1, 200);
+            UpdateWindow(child);
+            for pos in [200, 0, 175, 25, 200, 0] {
+                // Set the real thumb position but leave the center in the
+                // previous color, as if only the two ends were repainted.
+                SendMessageW(child, TBM_SETPOS, 1, pos);
+                UpdateWindow(child);
+                let dc = GetDC(child);
+                let old = if pos > 100 { RULE } else { MINT };
+                fill(dc, rect(width / 4, height / 2, width / 2, 1), old);
+                ReleaseDC(child, dc);
+                ValidateRect(child, null());
+                InvalidateRect(child, &rect(0, 0, 16, height), 0);
+                InvalidateRect(child, &rect(width - 16, 0, 16, height), 0);
+                SendMessageW(parent, WM_HSCROLL, TB_THUMBTRACK as usize, child as isize);
+                UpdateWindow(child);
+                let dc = GetDC(child);
+                let expected = if pos > 100 { MINT } else { RULE };
+                let bad =
+                    (width / 4..3 * width / 4).find(|&x| GetPixel(dc, x, height / 2) != expected);
+                ReleaseDC(child, dc);
+                assert!(bad.is_none(), "slider {id} at {pos}: stale pixel {bad:?}");
+            }
+            DestroyWindow(child);
+        }
+        DestroyWindow(parent);
+        UnregisterClassW(class.as_ptr(), instance);
+    }
+}

@@ -134,7 +134,12 @@ unsafe extern "system" fn proc(win: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
             0
         }
         WM_HSCROLL if l != 0 => {
-            PostMessageW(win, SLIDE, GetDlgCtrlID(l as HWND) as usize, 0);
+            // Native trackbars may dirty only the two thumb positions. Our
+            // filled track changes between them too. Coalesce rapid moves
+            // into the next paint of this control without erasing it first.
+            let slider = l as HWND;
+            InvalidateRect(slider, null(), 0);
+            PostMessageW(win, SLIDE, GetDlgCtrlID(slider) as usize, 0);
             0
         }
         WM_COMMAND
