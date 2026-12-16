@@ -1,0 +1,51 @@
+name: Build OpenVoice
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: x86_64-w64-mingw32-gcc-posix
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install cross compiler and Rust target
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-mingw-w64-x86-64-posix zip
+          rustup target add x86_64-pc-windows-gnu
+          cargo fetch --locked
+      - name: Build Linux server and Windows client
+        run: |
+          cargo build --offline --release --locked --bin voice-server --example verify --example load
+          cargo build --offline --release --locked --target x86_64-pc-windows-gnu -p voice-client --bin voice-client
+      - name: Test workspace and local channels
+        run: |
+          export OPEN_VOICE_TEST_EXE="$PWD/target/x86_64-pc-windows-gnu/release/voice-client.exe"
+          cargo test --offline --release --locked --workspace
+          sh scripts/check.sh
+      - name: Package and check offline installation
+        run: |
+          bash scripts/pack.sh
+          mkdir -p "$RUNNER_TEMP/install-check"
+          tar -xzf dist/*-linux-x64.tar.gz -C "$RUNNER_TEMP/install-check" --strip-components=1
+          sh "$RUNNER_TEMP/install-check/deploy/install.sh" --check 127.0.0.1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: OpenVoice-${{ github.sha }}
+          path: |
+            dist/open-voice-*.tar.gz
+            dist/open-voice-*.zip
+            dist/SHA256SUMS
+          if-no-files-found: error

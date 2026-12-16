@@ -1,6 +1,8 @@
-# OpenVoice 0.4.0 本地候选版
+# OpenVoice 0.4.0
 
-自有代码的许可证尚未选定。本交付供本地验证，未授权以公开开源版本发布。第三方组件及模型分别遵循其原许可证。
+Copyright 2026 OpenVoice contributors
+
+本项目自有代码使用 [Apache License 2.0](LICENSE)。第三方组件及模型分别遵循其原许可证。
 
 ## DPDFNet
 
@@ -12,4 +14,4 @@ CEVA / Ceva-IP，DPDFNet‑2 48 kHz HR，Apache License 2.0。附 [英文许可�
 
 ## 编解码与其他依赖
 
-Opus 通过 opus1 0.3.0 实现。原始版权、许可条件与免责声明见 voice-client/Opus-COPYING.txt。二进制包收录 third-party/DEPENDENCIES.tsv 和上游附带的许可文件，包含构建、测试及可选依赖的超集。源码包提供 scripts/notices.py 用于从 Cargo 缓存重新提取。视频通过 Windows Media Foundation 和系统驱动处理。未附第三方音频素材、测试录音或显卡驱动。公开分发前仍需复核许可、标识及视频编解码相关义务。
+Opus 通过 opus1 0.3.0 实现。原始版权、许可条件与免责声明见 voice-client/Opus-COPYING.txt。二进制包收录 third-party/DEPENDENCIES.tsv 和上游附带的许可文件，包含构建、测试及可选依赖的超集。源码包提供 scripts/notices.py 用于从 Cargo 缓存重新提取。视频通过 Windows Media Foundation 和系统驱动处理。未附第三方音频素材、测试录音或显卡驱动。

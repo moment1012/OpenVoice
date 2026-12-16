@@ -1,6 +1,6 @@
 """Collect package metadata and original notices from the locked Cargo sources."""
-import json, pathlib, subprocess, re
-out=pathlib.Path("dist/third-party")
+import json, pathlib, subprocess, re, sys
+out=pathlib.Path(sys.argv[1] if len(sys.argv)>1 else "dist/third-party")
 out.mkdir(exist_ok=True,parents=True)
 meta=json.loads(subprocess.check_output(["cargo","metadata","--offline","--locked","--format-version=1"]))
 items=[]
