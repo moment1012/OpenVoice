@@ -1,0 +1,4 @@
+[
+  {"name":"大厅","capacity":16,"height":720,"fps":30},
+  {"name":"游戏","capacity":12,"height":1080,"fps":60}
+]

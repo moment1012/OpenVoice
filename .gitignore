@@ -1,0 +1,8 @@
+/target/
+/dist/
+/data/
+*.pem
+*.key
+**/users.json
+**/invite
+**/identity.der

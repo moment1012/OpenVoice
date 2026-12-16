@@ -1,0 +1,33 @@
+# 候选版构建和验收
+
+本地候选 0.4.0，源码许可证待定。服务端、语音客户端、媒体协议和测试工具位于同一 Cargo 工作区。没有导入旧私有仓库历史、管理账号、更新密钥、试听音频或服务器目录。
+
+## 复现
+
+使用 Rust stable、Cargo.lock 和 Linux x86-64。Windows 原生构建需 Windows SDK 的 rc.exe，Linux 交叉构建需安装 MinGW-w64、windres 和 Rust 的 x86_64-pc-windows-gnu 目标。首次构建会下载依赖，完整缓存后可使用 --offline。
+
+```sh
+cargo build --release --locked --bin voice-server --example verify --example load
+cargo build --release --locked --target x86_64-pc-windows-gnu -p voice-client
+OPEN_VOICE_TEST_EXE="$PWD/target/x86_64-pc-windows-gnu/release/voice-client.exe" cargo test --release --locked --workspace
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo clippy --locked --target x86_64-pc-windows-gnu -p voice-client --all-targets -- -D warnings
+sh scripts/check.sh
+CPUS=0,1 bash scripts/load.sh
+```
+
+两个脚本会初始化临时账号目录，使用本机 TCP 47443、UDP 47000 和 47004。请在端口空闲的测试机运行。压测依赖 util-linux，按本机可用逻辑核编号调整 CPUS。测试账号密码为固定样例，仅供回环测试。身份核验使用 rustls TLS 1.3 和 rustls-rustcrypto 预发布版。默认构建的有效依赖树不启用 ring、OpenSSL、AWS-LC 或 C 版 libopus。构建工具、系统 API 与 GPU 驱动不计入应用层 Rust 代码。
+
+## 本机验收记录
+
+- 77 项自动化测试通过。覆盖账号生命周期、邀请轮换、Opus、丢包、B4 重置、回声处理、画面比例、时序、签名校验及其他回归。客户端和服务端通过 Clippy，Windows 端仅交叉编译。
+- 检查专属邀请名额、撤销、过期、重启持久化、登录独立性、普通账号越权拒绝、重复下载后缀及损坏文件名回退。用已构建的 Windows EXE 逐字节比较导出结果，在 Linux 临时目录验证同名替换与回滚。检查 VOICE- 编解码、服主码过期和重发、命令行恢复、重复注册拒绝、普通用户越权拒绝、服主转让和原权限失效、普通码轮换与撤销、动态频道增删、踢出与封禁。在 200 Mbps 和 4 Mbps 配置下分别启动临时实例，验证未进频道计入在线、第五人满员拒绝、注销释放、双路共享动态上限及低带宽降至 720p30。写入模拟已耗尽月流量后重启，核对登录可用、新语音被拒、离线账号不占名额。检查错误指纹拒绝、首次人工拒绝、注册、语音成员与音频隔离、频道满员、无效频道、超上限共享协商被拒、720p30 和 1080p60 同时发起共享、切换后旧票据停止接收、直播状态及 WSS 语音握手。
+- Linux 本机回环，服务端绑两个逻辑 CPU，进程虚拟地址空间限制为 2 GiB。两组各发送 10 秒。32 人全开麦收到 496000 / 496000 组双帧，服务端峰值 RSS 25236 KiB。20 人全开麦加一人共享给其中十人观看，收到 190000 / 190000 组双帧及 36000 / 36000 个模拟视频包，峰值 RSS 27252 KiB。每秒 30 批，每批 12 个 1100 字节模拟媒体负载。未运行 GPU 编解码。计数为回环收发量，不反映公网播放效果或长期容量。
+- 公开前待验证 Linux systemd 新机安装、Windows 11 文件夹选择、聊天软件实际转发、剪贴板与原生向导实机交互、运行中更改分辨率时的硬件编解码器重建、仅画面模式、多种显卡和声卡、系统声音排除、跨公网长时间抖动、真实 2 核 2 GB 云机及签名更新安装。服务端未做独立安全审计。当前每个 WSS 和 SSE 连接占一个线程，最多约 192 个并发控制连接，账号容量不代表可同时在线的人数。不要将控制端口当成无限制公共服务。
+- 从本地归档重新创建干净仓库时再决定自有代码许可证、发布名称及签名人。不要导入原工作目录的 Git 历史。
+
+## 可选签名更新
+
+默认的 voice-client/src/release.pub 是 32 字节全零占位，客户端不会订阅。维护者自行离线生成专用 Ed25519 密钥，把原始 32 字节公钥替换到该文件后重新构建，私钥保留在项目外。使用 OPEN_VOICE_RELEASE_KEY 指向私钥，运行 bash scripts/sign.sh。脚本使用 OpenSSL 命令行签名，不是客户端运行依赖。先复制 dist/updates 中的版本文件，再原子替换服务端数据目录下 updates/latest.json。可用同样方式镜像保留签名的 GitHub Releases 文件。不要把账号密钥用于更新签名。
+
+启用更新的构建还需要在客户端环境变量 OPEN_VOICE_UPDATES 中指定固定的 openvoice://服务器:端口#公钥指纹，不附邀请码。清除此变量即关闭更新。下载与通知复用固定指纹 TLS，不携带账号凭据。更新包还需通过独立发布密钥、版本、大小及 SHA-256 检查。候选版不连接 GitHub，不预置官方发布站。

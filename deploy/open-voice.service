@@ -1,0 +1,22 @@
+[Unit]
+Description=OpenVoice
+After=network.target
+
+[Service]
+User=open-voice
+Group=open-voice
+StateDirectory=open-voice
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/open-voice
+ExecStart=/usr/local/bin/voice-server start /var/lib/open-voice/data
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

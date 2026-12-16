@@ -1,0 +1,7 @@
+[workspace]
+members=["voice-client","voice-server"]
+resolver="2"
+
+[profile.release]
+strip=true
+lto="thin"
