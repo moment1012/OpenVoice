@@ -4,7 +4,7 @@
 
 ## 首次安装 Linux 服务端
 
-解压 [Linux x64 发行包](https://github.com/moment1012/OpenVoice/releases/download/v0.4.0/open-voice-0.4.0-linux-x64.tar.gz)，进入含有 `voice-server` 的目录。全新 systemd 主机上执行以下命令。
+解压 [Linux x64 发行包](https://github.com/moment1012/OpenVoice/releases/download/v0.4.1/open-voice-0.4.1-linux-x64.tar.gz)，进入含有 `voice-server` 的目录。全新 systemd 主机上执行以下命令。
 
 ```sh
 sudo sh deploy/install.sh
@@ -82,9 +82,9 @@ add 和 passwd 通过标准输入读取密码。不要把真实密码写进命�
 
 可选择 [systemd 单元](../deploy/open-voice.service)。创建无登录权限的 open-voice 系统用户及同名组，将程序安装到 /usr/local/bin/voice-server，建立该用户独占的 /var/lib/open-voice 目录。使用该用户在其中执行上述 setup，或放入已初始化的 data。将单元复制到 /etc/systemd/system 后运行 `systemctl daemon-reload` 和 `systemctl enable --now open-voice`。使用 journalctl -u open-voice 检查启动信息。
 
-## Windows x64 兼容性测试版
+## Windows x64 兼容性
 
-目标覆盖 Windows 10 1507 至 22H2（含 LTSC）和 Windows 11。尚未逐版本实机认证。此处说明适用于当前源码构建的测试版。
+目标覆盖 Windows 10 1507 至 22H2（含 LTSC）和 Windows 11。尚未逐版本实机认证。以下说明适用于 v0.4.1。
 
 - 主窗口和共享进程均支持旧版系统 DPI。观看时优先用系统 H.264 解码器和 D3D11。硬件路径不可用时尝试系统软件解码和 GDI 显示，可能增加 CPU 占用。关闭观看后随子进程释放。观看需要系统媒体组件、H.264 解码器和可用的播放设备。
 - Windows 10 1803 及以前显示“系统仅可观看”。从 1809 起尝试调用 [CreateFreeThreaded](https://learn.microsoft.com/en-us/uwp/api/windows.graphics.capture.direct3d11captureframepool) 采集画面，还需要可用的系统选择器及 H.264 硬件编码器。
