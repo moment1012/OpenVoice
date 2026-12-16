@@ -128,9 +128,16 @@ impl Encoder {
         }
     }
 }
-pub unsafe fn decoder(mgr: &IMFDXGIDeviceManager, ty: &IMFMediaType) -> Result<IMFTransform> {
+pub unsafe fn decoder(
+    mgr: Option<&IMFDXGIDeviceManager>,
+    ty: &IMFMediaType,
+) -> Result<IMFTransform> {
     let t: IMFTransform = CoCreateInstance(&CLSID_MSH264DecoderMFT, None, CLSCTX_INPROC_SERVER)?;
-    setup(&t, mgr)?;
+    if let Some(mgr) = mgr {
+        setup(&t, mgr)?;
+    } else if let Ok(attributes) = t.GetAttributes() {
+        let _ = attributes.SetUINT32(&MF_LOW_LATENCY, 1);
+    }
     t.SetInputType(0, ty, 0)?;
     nv12(&t)?;
     start(&t)?;

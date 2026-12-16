@@ -53,7 +53,7 @@ unsafe extern "system" fn dialog(win: HWND, msg: u32, w: WPARAM, l: LPARAM) -> i
             SetWindowLongPtrW(win, GWLP_USERDATA, l);
             let f = &*(l as *const Form);
             set(win, f.title);
-            let dpi = GetDpiForWindow(win) as i32;
+            let dpi = crate::compat::dpi(win);
             let px = |n: i32| n * dpi / 96;
             let mut r = RECT {
                 left: 0,

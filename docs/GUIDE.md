@@ -81,3 +81,12 @@ max_online_users = 8
 add 和 passwd 通过标准输入读取密码。不要把真实密码写进命令历史。停机后备份整个 data 目录，包括 identity.key、users.json、access.json、packages.json、channels.json、config.toml 和 traffic.json。迁移到新地址后保留密钥，按新地址重新生成邀请码。自签证书随启动重新签发，密钥保留时指纹不变。密钥丢失后需要重新分发指纹。备份包含账户和会话机密，勿加入源码包。
 
 可选择 [systemd 单元](../deploy/open-voice.service)。创建无登录权限的 open-voice 系统用户及同名组，将程序安装到 /usr/local/bin/voice-server，建立该用户独占的 /var/lib/open-voice 目录。使用该用户在其中执行上述 setup，或放入已初始化的 data。将单元复制到 /etc/systemd/system 后运行 `systemctl daemon-reload` 和 `systemctl enable --now open-voice`。使用 journalctl -u open-voice 检查启动信息。
+
+## Windows x64 兼容性测试版
+
+目标覆盖 Windows 10 1507 至 22H2（含 LTSC）和 Windows 11。尚未逐版本实机认证。此处说明适用于当前源码构建的测试版。
+
+- 主窗口和共享进程均支持旧版系统 DPI。观看时优先用系统 H.264 解码器和 D3D11。硬件路径不可用时尝试系统软件解码和 GDI 显示，可能增加 CPU 占用。关闭观看后随子进程释放。观看需要系统媒体组件、H.264 解码器和可用的播放设备。
+- Windows 10 1803 及以前显示“系统仅可观看”。从 1809 起尝试调用 [CreateFreeThreaded](https://learn.microsoft.com/en-us/uwp/api/windows.graphics.capture.direct3d11captureframepool) 采集画面，还需要可用的系统选择器及 H.264 硬件编码器。
+- 发起共享时，低于 [Windows Build 20348](https://learn.microsoft.com/en-us/windows/win32/api/audioclientactivationparams/ne-audioclientactivationparams-audioclient_activation_type) 的系统限定为仅画面，避免将频道通话录入共享。该限制不影响接收别人的共享声音。
+- 旧机验收时建议用另一台 Windows 11 设备发起带声音的共享。旧机加入通话后观看，检查频道语音、共享声音及其独立音量、720p 与 1080p 切换、退出观看后继续通话。另测注册与恢复登录、频道切换、服主管理、托盘、音频设备、回声消除及更新。

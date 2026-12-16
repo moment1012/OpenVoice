@@ -24,7 +24,6 @@ use windows_sys::Win32::{
             INITCOMMONCONTROLSEX, ODS_DISABLED, ODS_FOCUS, ODS_SELECTED, TBM_SETPAGESIZE,
             TBM_SETPOS, TBM_SETRANGEMAX, TBS_NOTICKS,
         },
-        HiDpi::*,
         Input::KeyboardAndMouse::{EnableWindow, GetFocus, SetFocus},
         Shell::*,
         WindowsAndMessaging::*,
@@ -290,7 +289,7 @@ impl Ui {
     unsafe fn label(&self, id: usize, s: &str) {
         if id == 24 {
             let c = self.controls[id];
-            let dpi = GetDpiForWindow(self.win) as i32;
+            let dpi = crate::compat::dpi(self.win);
             let px = |n| n * dpi / 96;
             let height = if self.own.is_some() || self.online {
                 28
@@ -434,13 +433,15 @@ impl Ui {
                 ((own || self.picker.is_none())
                     && (own
                         || id == WATCH && (self.watch_target().is_some() || self.screen.is_some())
-                        || id == SHARE && self.screen.is_none())) as i32,
+                        || id == SHARE && crate::compat::PUBLISH.picture && self.screen.is_none()))
+                    as i32,
             );
             self.label(
                 id,
                 match (id == SHARE, own) {
                     (true, true) => "停止共享",
                     (false, true) => "停止观看",
+                    (true, false) if !crate::compat::PUBLISH.picture => "系统仅可观看",
                     (true, false) => "共享屏幕",
                     _ if self.screen.is_some() => "切换",
                     _ => "观看",
@@ -790,7 +791,7 @@ impl Ui {
                         "密码"
                     },
                 );
-                let dpi = GetDpiForWindow(self.win) as i32;
+                let dpi = crate::compat::dpi(self.win);
                 SetWindowPos(
                     self.controls[LOGIN],
                     null_mut(),
@@ -1006,15 +1007,20 @@ impl Ui {
                         let Some(i) = self.choices_menu(SHARE, &labels, selected) else {
                             return;
                         };
+                        let audio = if crate::compat::PUBLISH.sound {
+                            vec!["共享系统声音（排除通话）".into(), "仅共享画面".into()]
+                        } else {
+                            vec!["仅画面（系统无法排除通话）".into()]
+                        };
                         let Some(sound) = self.choices_menu(
                             SHARE,
-                            &["共享系统声音（排除通话）".into(), "仅共享画面".into()],
-                            usize::from(!a.system_sound),
+                            &audio,
+                            usize::from(crate::compat::PUBLISH.sound && !a.system_sound),
                         ) else {
                             return;
                         };
                         let a = self.account.as_mut().unwrap();
-                        a.system_sound = sound == 0;
+                        a.system_sound = crate::compat::PUBLISH.sound && sound == 0;
                         a.quality = choices[i];
                         match Remote::new(true)
                             .and_then(|s| s.pick(self.win as isize).map(|id| (s, id)))
@@ -1796,13 +1802,13 @@ fn run_window(saved: Option<Account>, fallback: &mut Option<Manual>) {
             .ok()
             .ok()
             .map(|_| Apartment);
-        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
+        crate::compat::init_dpi();
         let common = INITCOMMONCONTROLSEX {
             dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
             dwICC: ICC_BAR_CLASSES,
         };
         InitCommonControlsEx(&common);
-        let dpi = GetDpiForSystem() as i32;
+        let dpi = crate::compat::system_dpi();
         let px = |n: i32| n * dpi / 96;
         let instance = GetModuleHandleW(null());
         let class = wide("OpenVoiceV1");

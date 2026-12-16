@@ -15,7 +15,7 @@ use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_SINGLE
 use windows_sys::Win32::{
     Foundation::*,
     System::LibraryLoader::GetModuleHandleW,
-    UI::{Controls::*, HiDpi::*, WindowsAndMessaging::*},
+    UI::{Controls::*, WindowsAndMessaging::*},
 };
 
 static VOICE_PID: OnceLock<u32> = OnceLock::new();
@@ -48,7 +48,7 @@ pub fn run() {
         }
     });
     let result = unsafe {
-        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
+        crate::compat::init_dpi();
         InitCommonControlsEx(&INITCOMMONCONTROLSEX {
             dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
             dwICC: ICC_BAR_CLASSES,

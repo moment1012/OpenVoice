@@ -17,18 +17,18 @@ type Out = *mut Raw;
 // system libraries loaded for this worker's lifetime, including COM teardown.
 macro_rules! media_api {
     ($($dll:ident: $file:literal {
-        $($field:ident = $export:ident($($arg:ty),*);)+
+        $($field:ident = $export:ident($($arg:ty),*);)*
         @optional { $($opt:ident = $name:ident($($ty:ty),*);)* }
     })+) => {
         struct Api {
-            $($($field: unsafe extern "system" fn($($arg),*) -> HRESULT,)+
+            $($($field: unsafe extern "system" fn($($arg),*) -> HRESULT,)*
             $($opt: Option<unsafe extern "system" fn($($ty),*) -> HRESULT>,)*)+
         }
 
         unsafe fn load() -> Outcome<Api> {
             $(
                 let $dll = LoadLibraryExW(crate::wide($file).as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
-                if $dll.is_null() {
+                if $dll.is_null() && !stringify!($($field)*).is_empty() {
                     return Err(format!("无法加载 {}，请检查 Windows 媒体或图形组件", $file));
                 }
             )+
@@ -39,8 +39,8 @@ macro_rules! media_api {
                         .ok_or_else(|| format!("{} 缺少 {}", $file, stringify!($export)))?;
                     std::mem::transmute::<unsafe extern "system" fn() -> isize,
                         unsafe extern "system" fn($($arg),*) -> HRESULT>(address)
-                },)+
-                $($opt: GetProcAddress($dll, concat!(stringify!($name),"\0").as_ptr())
+                },)*
+                $($opt: if $dll.is_null() { None } else { GetProcAddress($dll, concat!(stringify!($name),"\0").as_ptr()) }
                     .map(|address| std::mem::transmute::<unsafe extern "system" fn() -> isize,
                         unsafe extern "system" fn($($ty),*) -> HRESULT>(address)),)*)+
             })
@@ -56,18 +56,18 @@ media_api! {
         sample = MFCreateSample(Out);
         buffer = MFCreateMemoryBuffer(u32, Out);
         aligned = MFCreateAlignedMemoryBuffer(u32, u32, Out);
-        attributes = MFCreateAttributes(Out, u32);
-        manager = MFCreateDXGIDeviceManager(*mut u32, Out);
-        surface = MFCreateDXGISurfaceBuffer(*const GUID, Raw, u32, BOOL, Out);
-        enumerate = MFTEnumEx(GUID, u32, *const MFT_REGISTER_TYPE_INFO, *const MFT_REGISTER_TYPE_INFO, *mut Out, *mut u32);
         @optional {
+            attributes = MFCreateAttributes(Out, u32);
+            manager = MFCreateDXGIDeviceManager(*mut u32, Out);
+            surface = MFCreateDXGISurfaceBuffer(*const GUID, Raw, u32, BOOL, Out);
+            enumerate = MFTEnumEx(GUID, u32, *const MFT_REGISTER_TYPE_INFO, *const MFT_REGISTER_TYPE_INFO, *mut Out, *mut u32);
             allocator = MFCreateVideoSampleAllocatorEx(*const GUID, Out);
         }
     }
     d3d: "d3d11.dll" {
-        device = D3D11CreateDeviceAndSwapChain(Raw, D3D_DRIVER_TYPE, HMODULE, D3D11_CREATE_DEVICE_FLAG,
-            *const D3D_FEATURE_LEVEL, u32, u32, *const DXGI_SWAP_CHAIN_DESC, Out, Out, *mut D3D_FEATURE_LEVEL, Out);
         @optional {
+            device = D3D11CreateDeviceAndSwapChain(Raw, D3D_DRIVER_TYPE, HMODULE, D3D11_CREATE_DEVICE_FLAG,
+                *const D3D_FEATURE_LEVEL, u32, u32, *const DXGI_SWAP_CHAIN_DESC, Out, Out, *mut D3D_FEATURE_LEVEL, Out);
             capture = CreateDirect3D11DeviceFromDXGIDevice(Raw, Out);
         }
     }
@@ -120,15 +120,15 @@ pub(super) unsafe fn aligned(size: u32, alignment: u32) -> Result<IMFMediaBuffer
     create(|out| f(size, alignment, out))
 }
 pub(super) unsafe fn attributes(count: u32) -> Result<IMFAttributes> {
-    let f = api()?.attributes;
+    let f = api()?.attributes.ok_or(E_NOTIMPL)?;
     create(|out| f(out, count))
 }
 pub(super) unsafe fn manager(token: &mut u32) -> Result<IMFDXGIDeviceManager> {
-    let f = api()?.manager;
+    let f = api()?.manager.ok_or(E_NOTIMPL)?;
     create(|out| f(token, out))
 }
 pub(super) unsafe fn surface(texture: &ID3D11Texture2D) -> Result<IMFMediaBuffer> {
-    let f = api()?.surface;
+    let f = api()?.surface.ok_or(E_NOTIMPL)?;
     create(|out| {
         f(
             &ID3D11Texture2D::IID,
@@ -151,7 +151,7 @@ pub(super) unsafe fn enumerate(
     list: &mut *mut Option<IMFActivate>,
     count: &mut u32,
 ) -> Result<()> {
-    (api()?.enumerate)(
+    (api()?.enumerate.ok_or(E_NOTIMPL)?)(
         category,
         flags.0 as u32,
         input,
@@ -173,7 +173,7 @@ pub(super) unsafe fn device(
     } else {
         null_mut()
     };
-    (api()?.device)(
+    (api()?.device.ok_or(E_NOTIMPL)?)(
         null_mut(),
         D3D_DRIVER_TYPE_HARDWARE,
         HMODULE::default(),
@@ -191,7 +191,21 @@ pub(super) unsafe fn device(
     Ok((dev.ok_or(E_POINTER)?, ctx.ok_or(E_POINTER)?, swap))
 }
 pub(super) fn check_capture() -> Outcome<()> {
-    if api().is_ok_and(|loaded| loaded.capture.is_some()) {
+    if !crate::compat::PUBLISH.picture
+        || !GraphicsCaptureSession::IsSupported().unwrap_or(false)
+        || windows_core::factory::<Direct3D11CaptureFramePool, IDirect3D11CaptureFramePoolStatics2>(
+        )
+        .is_err()
+    {
+        return Err("系统不支持采集，可观看共享".into());
+    }
+    if api().is_ok_and(|loaded| {
+        loaded.capture.is_some()
+            && loaded.device.is_some()
+            && loaded.manager.is_some()
+            && loaded.enumerate.is_some()
+            && loaded.surface.is_some()
+    }) {
         Ok(())
     } else {
         Err("系统缺少 D3D11 采集接口".into())

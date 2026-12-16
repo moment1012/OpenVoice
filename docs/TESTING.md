@@ -40,3 +40,9 @@ CPUS=0,1 bash scripts/load.sh
 - 分别检查观看音量、全屏、关闭观看、频道切换、语音重连和退出。关闭或异常终止主程序后，检查没有遗留媒体进程。单独终止媒体进程，检查通话继续且能再次共享。
 - 在同一场景交替关闭和开启共享，重复三轮。停止后等待 30 秒并比较主程序资源，记录游戏帧时间、1% Low、客户端 3D 和编码引擎负载。记录实际输出帧率和观看人数，避免把无人观看时的空闲状态当作编码负载。
 - 使用专属客户端和通用客户端各测一次。确认子进程沿用已验证的服务器地址与公钥指纹，命令行中没有登录令牌。更换服务器密钥后旧会话不能连接新实例。
+
+## Windows 兼容性回归
+
+在 Linux 构建 Windows 客户端后执行 `sh scripts/check-startup.sh`，检查媒体 DLL 及较新 DPI 函数是否被静态导入。Windows 端执行 `cargo test --release --locked -p voice-client --bin voice-client -- --ignored without_capture --test-threads=1`，验证软件显示和播放设备。另可将环境变量 `VOICE_TEST_FRAMES` 指向含 12 个 720p30 H.264 Annex B 访问单元的目录，文件名依次为 `frame00.h264` 至 `frame11.h264`，首帧含 SPS、PPS、IDR。执行 `cargo test --release --locked -p voice-client --bin voice-client -- --ignored compatible_video_and_audio --nocapture` 同时测试视频与合成音频。
+
+Wine 虚拟桌面下禁用 D3D11，合成码流测试显示 12 帧，音频送入虚拟播放设备。缺少 D3D11 和 Media Foundation 时登录窗口仍可显示。此测试未覆盖真实驱动、声卡听感或跨机通话。

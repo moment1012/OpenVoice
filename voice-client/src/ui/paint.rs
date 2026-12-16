@@ -73,7 +73,7 @@ pub(super) unsafe fn background(win: HWND, dc: HDC) {
     let mut area = RECT::default();
     GetClientRect(win, &mut area);
     fill(dc, area, BG);
-    let dpi = GetDpiForWindow(win) as i32;
+    let dpi = crate::compat::dpi(win);
     let px = |n| n * dpi / 96;
     let visible = |id| {
         let c = GetDlgItem(win, id);
@@ -111,7 +111,7 @@ pub(super) unsafe fn button(d: &DRAWITEMSTRUCT) {
     let s = text(d.hwndItem);
     let id = d.CtlID as usize;
     let r = d.rcItem;
-    let dpi = GetDpiForWindow(d.hwndItem) as i32;
+    let dpi = crate::compat::dpi(d.hwndItem);
     let px = |v| v * dpi / 96;
     let panel = matches!(id, PREV | NEXT);
     let bg = if panel { CARD } else { BG };
@@ -295,7 +295,7 @@ pub(super) unsafe extern "system" fn display(
     let dc = BeginPaint(win, &mut ps);
     let mut r = RECT::default();
     GetClientRect(win, &mut r);
-    let dpi = GetDpiForWindow(win) as i32;
+    let dpi = crate::compat::dpi(win);
     let px = |n| n * dpi / 96;
     let font = SelectObject(dc, SendMessageW(win, WM_GETFONT, 0, 0) as _);
     let s = text(win);

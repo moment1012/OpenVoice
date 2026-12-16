@@ -8,11 +8,15 @@ mod capture;
 #[cfg(windows)]
 mod close_dialog;
 #[cfg(any(windows, test))]
+mod compat;
+#[cfg(any(windows, test))]
 mod echo;
 #[cfg(windows)]
 mod loopback;
 #[cfg(all(feature = "memory-diag", any(windows, test)))]
 mod memory;
+#[cfg(any(windows, test))]
+mod nv12;
 #[cfg(any(windows, test))]
 mod playback;
 #[cfg(any(windows, test))]

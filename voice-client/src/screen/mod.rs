@@ -25,6 +25,7 @@ impl Profile {
 }
 mod fit;
 mod net;
+mod view_video;
 mod window;
 
 mod timing;
@@ -680,14 +681,17 @@ unsafe fn watch(
     viewer: &window::Viewer,
     mut profile: Profile,
 ) -> Result<()> {
-    let mut g = gpu::Gpu::new(Some(HWND(viewer.surface as _)), None, profile)?;
-    let mut ty = codec::media(MFVideoFormat_H264, 6000, profile)?;
-    let mut decoder = None;
     let mut player = sound::Player::new()?;
+    let mut video = view_video::Video::new(viewer.surface, profile, true)?;
 
-    let _ = info.send("正在观看频道共享".into());
-    let mut video = std::collections::VecDeque::new();
-
+    let _ = info.send(
+        if video.hardware() {
+            "正在观看频道共享"
+        } else {
+            "正在观看频道共享 · 兼容解码"
+        }
+        .into(),
+    );
     let mut playout = crate::stream_buffer::Playout::default();
     let mut report = now();
     let mut shown = 0;
@@ -698,13 +702,13 @@ unsafe fn watch(
         if !viewer.visible() {
             break;
         }
-        let mut display = None;
-        while video.front().is_some_and(|(due, _)| *due <= now()) {
-            display = video.pop_front()
-        }
-        if let Some((_, frame)) = display {
-            g.show(&frame)?;
-            shown += 1;
+
+        match video.display(now()) {
+            Ok(true) => {
+                shown += 1;
+            }
+            Ok(false) => (),
+            Err(e) => video.downgrade(e, &info)?,
         }
         let current = now();
         if current - report >= 10_000_000 {
@@ -748,14 +752,11 @@ unsafe fn watch(
             let next = Profile::parse(header).map_err(|e| fail(&e))?;
             body = &body[2..];
             if next != profile {
-                video.clear();
-                decoder = None;
-                drop(g);
                 profile = next;
-                g = gpu::Gpu::new(Some(HWND(viewer.surface as _)), None, profile)?;
-                ty = codec::media(MFVideoFormat_H264, 6000, profile)?;
+                video.resize(profile)?;
             }
         }
+        let mut config = &[][..];
         if key {
             if body.len() < 4 {
                 continue;
@@ -764,46 +765,16 @@ unsafe fn watch(
             if len > 65536 || len + 4 >= body.len() {
                 continue;
             }
-            if len > 0 && decoder.is_none() {
-                ty.SetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &body[4..4 + len])?;
-            }
+            config = &body[4..4 + len];
             body = &body[4 + len..];
-        } else if b[0] != b'V' {
+        } else if b[0] != b'V' || body.is_empty() {
             continue;
         }
-        if decoder.is_none() {
-            if !key {
-                continue;
-            }
-            decoder = Some(codec::decoder(&g.mgr, &ty)?);
-        }
-        let d = decoder.as_ref().unwrap();
-        let n = body.len();
-        let buf = media_api::buffer(n as u32)?;
-        let mut ptr = std::ptr::null_mut();
-        buf.Lock(&mut ptr, None, None)?;
-        std::ptr::copy_nonoverlapping(body.as_ptr(), ptr, n);
-        buf.Unlock()?;
-        buf.SetCurrentLength(n as u32)?;
-        let sample = media_api::sample()?;
-        sample.AddBuffer(&buf)?;
-        sample.SetSampleTime(pts)?;
-        sample.SetSampleDuration(profile.period())?;
-        if key {
-            sample.SetUINT32(&MFSampleExtension_CleanPoint, 1)?
-        }
-        d.ProcessInput(0, &sample, 0)?;
-        loop {
-            match codec::output(d) {
-                Ok(Some(frame)) => {
-                    if video.len() >= 3 {
-                        video.pop_front();
-                    }
-                    video.push_back((base + frame.GetSampleTime()? + 300000, frame));
-                }
-                Ok(None) => break,
-                Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => codec::nv12(d)?,
-                Err(e) => return Err(e),
+
+        if let Err(e) = video.input(key, config, body, pts, base) {
+            video.downgrade(e, &info)?;
+            if key {
+                video.input(true, config, body, pts, base)?;
             }
         }
     }

@@ -1,9 +1,7 @@
 use crate::{settings::Close, wide};
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::{
-    Foundation::*,
-    System::LibraryLoader::GetModuleHandleW,
-    UI::{HiDpi::GetDpiForWindow, WindowsAndMessaging::*},
+    Foundation::*, System::LibraryLoader::GetModuleHandleW, UI::WindowsAndMessaging::*,
 };
 
 // Empty standard dialog template followed by zero menu, class and title.
@@ -41,7 +39,7 @@ unsafe extern "system" fn dialog(win: HWND, msg: u32, w: WPARAM, l: LPARAM) -> i
     match msg {
         WM_INITDIALOG => {
             SetWindowTextW(win, wide("关闭窗口时").as_ptr());
-            let dpi = GetDpiForWindow(win) as i32;
+            let dpi = crate::compat::dpi(win);
             let px = |n: i32| n * dpi / 96;
             let mut r = RECT {
                 left: 0,
