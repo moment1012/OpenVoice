@@ -11,6 +11,8 @@ mod close_dialog;
 mod compat;
 #[cfg(any(windows, test))]
 mod echo;
+#[cfg(any(windows, test))]
+mod health;
 #[cfg(windows)]
 mod loopback;
 #[cfg(all(feature = "memory-diag", any(windows, test)))]
@@ -43,6 +45,9 @@ fn wide(s: &str) -> Vec<u16> {
 fn main() {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--screen-worker")) {
         screen::run_worker();
+        return;
+    }
+    if health::dispatch() {
         return;
     }
     if !update::windows::installer() {

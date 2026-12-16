@@ -272,6 +272,40 @@ pub fn enumerate() -> windows::core::Result<Choices> {
         Ok(choices)
     }
 }
+// Check the selected endpoints without opening a recording or playback stream.
+pub fn check_endpoints() -> u32 {
+    use crate::health::{MIC, OUTPUT, PRIVACY, UNKNOWN};
+    unsafe {
+        if CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_err() {
+            return UNKNOWN;
+        }
+        let _apt = Apartment;
+        let Ok(devices) =
+            CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        else {
+            return UNKNOWN;
+        };
+        let selected = crate::settings::Settings::load("settings").devices;
+        let mut flags = 0;
+        for ((flow, flag), id) in [(eCapture, MIC), (eRender, OUTPUT)]
+            .into_iter()
+            .zip(selected)
+        {
+            let result = endpoint(&devices, flow, &id).and_then(|d| {
+                let client: IAudioClient = d.Activate(CLSCTX_ALL, None)?;
+                client.GetDevicePeriod(Some(&mut 0), None)
+            });
+            if let Err(e) = result {
+                flags |= if flag == MIC && e.code().0 as u32 == 0x80070005 {
+                    PRIVACY
+                } else {
+                    flag
+                };
+            }
+        }
+        flags
+    }
+}
 unsafe fn endpoint(
     devices: &IMMDeviceEnumerator,
     flow: EDataFlow,

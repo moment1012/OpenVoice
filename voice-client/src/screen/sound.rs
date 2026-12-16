@@ -19,6 +19,11 @@ pub struct Audio {
 }
 impl Audio {
     pub unsafe fn start(pid: u32) -> Result<Self> {
+        let audio = Self::prepare(pid)?;
+        audio.client.Start()?;
+        Ok(audio)
+    }
+    pub(super) unsafe fn prepare(pid: u32) -> Result<Self> {
         if pid == 0 {
             return Err(E_INVALIDARG.into());
         }
@@ -72,7 +77,6 @@ impl Audio {
             None,
         )?;
         let capture = client.GetService()?;
-        client.Start()?;
         Ok(Self { client, capture })
     }
     pub unsafe fn pump(

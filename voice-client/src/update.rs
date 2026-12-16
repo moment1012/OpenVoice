@@ -1,4 +1,6 @@
-//! Only version, size and digest are signed. The origin and file names are fixed.
+//! Only version, size and digest are signed. The destination is always the running executable.
+#[cfg(windows)]
+mod swap;
 use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
 use std::{
@@ -241,18 +243,6 @@ pub mod windows {
         pub status: String,
     }
     fn subscribe(tx: mpsc::SyncSender<Event>) {
-        #[cfg(not(feature = "memory-diag"))]
-        if let Ok(path) = env::current_exe() {
-            let helper = path.with_file_name(HELPER);
-            if helper.metadata().is_ok_and(|m| m.len() <= LIMIT as u64) {
-                if let (Ok(a), Ok(b)) = (file_hash(&helper), file_hash(&path)) {
-                    if a == b {
-                        let _ = fs::remove_file(helper);
-                    }
-                }
-            }
-        }
-
         let mut delay = 3;
         let mut pending = None;
         loop {
@@ -297,14 +287,9 @@ pub mod windows {
                 "自动更新已关闭"
             } else if local {
                 "本机测试 · 未订阅更新"
-            } else if cfg!(feature = "memory-diag")
-                || env::current_exe()
-                    .is_ok_and(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(allowed))
-            {
+            } else {
                 thread::spawn(move || subscribe(tx));
                 "正在连接更新推送"
-            } else {
-                "请保留原始客户端文件名以启用更新"
             };
             Self {
                 rx,
@@ -316,8 +301,28 @@ pub mod windows {
         pub fn ready(&self) -> bool {
             self.ready.is_some()
         }
-        pub fn request_restart(&mut self) {
-            self.restart = self.ready()
+        pub fn request_restart(&mut self, call: Option<&Account>, muted: bool) -> bool {
+            let Some(Download(release, data)) = self.ready.as_mut() else {
+                return false;
+            };
+            let pid = std::process::id();
+            let resume = call.and_then(|a| ticket(a, a.channel, muted, pid));
+            let result = swap::install(release, data, |path| {
+                let mut cmd = Command::new(path);
+                cmd.arg("--after-update")
+                    .arg(pid.to_string())
+                    .env_remove(RESUME);
+                if let Some(ticket) = resume {
+                    cmd.env(RESUME, ticket);
+                }
+                cmd.spawn().map(|_| ())
+            });
+            if result.is_err() {
+                warn();
+                return false;
+            }
+            self.restart = true;
+            true
         }
         pub fn poll(&mut self) -> bool {
             let mut changed = false;
@@ -338,9 +343,12 @@ pub mod windows {
             changed
         }
         pub fn finish(&mut self) {
+            if self.restart {
+                return;
+            }
             self.poll();
-            if let Some(Download(release, data)) = self.ready.take() {
-                if launch(release, data, self.restart).is_err() {
+            if let Some(Download(release, mut data)) = self.ready.take() {
+                if swap::install(&release, &mut data, |_| Ok(())).is_err() {
                     warn();
                 }
             }
@@ -356,46 +364,58 @@ pub mod windows {
             );
         }
     }
-    fn launch(release: Release, data: fs::File, restart: bool) -> io::Result<()> {
-        use std::os::windows::fs::OpenOptionsExt;
-        let target = env::current_exe()?;
-        let helper = target.with_file_name(HELPER);
-        let temp = target.with_extension(format!("{}.download", std::process::id()));
-        if write_new(&temp, data)? != release.digest {
-            let _ = fs::remove_file(&temp);
-            return Err(io::Error::other("modified update"));
-        }
-        if let Err(err) = fs::rename(&temp, &helper) {
-            let _ = fs::remove_file(&temp);
-            return Err(err);
-        }
-        // Deny modification and replacement between verification and CreateProcess.
-        let mut locked = fs::OpenOptions::new()
-            .read(true)
-            .share_mode(1)
-            .open(&helper)?;
-        if transfer(&mut locked, io::sink(), release.size)? != (release.size, release.digest) {
-            return Err(io::Error::other("invalid download"));
-        }
-        let previous = file_hash(&target)?
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>();
-        let name = target
-            .file_name()
-            .and_then(|n| n.to_str())
-            .filter(|n| allowed(n))
-            .ok_or_else(|| io::Error::other("invalid client name"))?;
-        Command::new(helper)
-            .env("OPEN_VOICE_INSTALL_NAME", name)
-            .arg("--install")
-            .arg(previous)
-            .arg(std::process::id().to_string())
-            .arg(if restart { "--restart" } else { "--exit" })
-            .spawn()?;
-        Ok(())
+    const RESUME: &str = "VOICE_UPDATE_REJOIN";
+    // Only a digest is passed to the new instance. A different login, server,
+    // channel, or mute flag cannot reuse this handoff.
+    fn ticket(a: &Account, index: usize, muted: bool, pid: u32) -> Option<String> {
+        let login = a.screen_login();
+        let name = a.channels.get(index)?["name"].as_str()?;
+        voice_client::key(&login.token)?;
+        let fields =
+            serde_json::to_vec(&(pid, login.host, login.id, index, name, muted, login.token))
+                .ok()?;
+        Some(format!("{index}:{muted}:{:x}", Sha256::digest(fields)))
     }
-    fn probe(path: &Path) -> bool {
+    static HANDOFF: std::sync::Mutex<Option<(u32, String)>> = std::sync::Mutex::new(None);
+    pub fn rejoin(account: &mut Account) -> Option<bool> {
+        let (pid, value) = HANDOFF.lock().ok()?.take()?;
+        let mut fields = value.split(':');
+        let index = fields.next()?.parse().ok()?;
+        let muted = fields.next()?.parse().ok()?;
+        if ticket(account, index, muted, pid)? != value {
+            return None;
+        }
+        account.channel = index;
+        Some(muted)
+    }
+    pub fn startup() {
+        use windows_sys::Win32::{
+            Foundation::{CloseHandle, WAIT_OBJECT_0},
+            System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE},
+        };
+        if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--after-update")) {
+            if let Some(pid) = env::args().nth(2).and_then(|s| s.parse::<u32>().ok()) {
+                let done = unsafe {
+                    let parent = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+                    if parent.is_null() {
+                        std::io::Error::last_os_error().raw_os_error() == Some(87)
+                    } else {
+                        let status = WaitForSingleObject(parent, 15000);
+                        CloseHandle(parent);
+                        status == WAIT_OBJECT_0
+                    }
+                };
+                if done {
+                    if let Ok(value) = env::var(RESUME) {
+                        *HANDOFF.lock().unwrap() = Some((pid, value));
+                    }
+                }
+            }
+            env::remove_var(RESUME);
+        }
+        let _ = swap::init();
+    }
+    pub(super) fn probe(path: &Path) -> bool {
         let Ok(mut child) = Command::new(path).arg("--check-startup").spawn() else {
             return false;
         };
@@ -410,6 +430,7 @@ pub mod windows {
         let _ = child.wait();
         false
     }
+    // Compatibility only for clients predating 0.4.3 which launch the downloaded image.
     fn install() -> io::Result<()> {
         use windows_sys::Win32::{
             Foundation::{CloseHandle, WAIT_OBJECT_0},
@@ -446,6 +467,7 @@ pub mod windows {
         let target = helper.with_file_name(name);
         let data = fs::File::open(&helper)?;
         replace(&target, previous, data, probe)?;
+        let _ = swap::retire_legacy(&helper, &target);
         // Older clients do not pass a mode and expect a normal exit.
         if env::args().nth(4).as_deref() == Some("--restart") {
             Command::new(target)
@@ -453,6 +475,40 @@ pub mod windows {
                 .spawn()?;
         }
         Ok(())
+    }
+    #[test]
+    #[cfg(not(feature = "memory-diag"))]
+    fn resume_is_one_shot_and_bound_to_session_and_channel() {
+        let mut a = Account::for_screen(crate::screen_ipc::Login {
+            host: format!("127.0.0.1:47443#{}", "ab".repeat(32)),
+            id: 12,
+            token: "dd".repeat(32),
+            channel: 0,
+            quality: [72, 30],
+            sound: true,
+        })
+        .unwrap();
+        a.channels = vec![
+            serde_json::json!({"name":"一"}),
+            serde_json::json!({"name":"二"}),
+        ];
+        for muted in [true, false] {
+            let value = ticket(&a, 1, muted, 42).unwrap();
+            assert!(!value.contains(&"dd".repeat(32)));
+            let load = |v: String| *HANDOFF.lock().unwrap() = Some((42, v));
+            load(value.clone());
+            assert_eq!(rejoin(&mut a), Some(muted));
+            assert_eq!(a.channel, 1);
+            assert_eq!(rejoin(&mut a), None);
+            load(value.replace(&muted.to_string(), &(!muted).to_string()));
+            assert_eq!(rejoin(&mut a), None);
+            load(value.clone());
+            a.id += 1;
+            assert_eq!(rejoin(&mut a), None);
+            load(value);
+            a.channels.reverse();
+            assert_eq!(rejoin(&mut a), None);
+        }
     }
     pub fn installer() -> bool {
         if env::args().nth(1).as_deref() != Some("--install") {

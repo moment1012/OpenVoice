@@ -63,7 +63,9 @@ use windows::{
 };
 use windows_core::{Result, *};
 mod gpu;
+mod inspect;
 mod media_api;
+pub(crate) use inspect::media_issues;
 mod sound;
 pub use sound::VOLUME;
 

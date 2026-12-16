@@ -54,6 +54,7 @@ const MIC: usize = 49;
 const SPEAKER: usize = 50;
 const ECHO: usize = 51;
 const REGISTER: usize = 52;
+const SYSTEM_CHECK: usize = 53;
 const CHANNEL: usize = 55;
 const BASE: usize = 56;
 const ROWS: usize = 3;
@@ -217,6 +218,7 @@ unsafe fn icon(instance: HINSTANCE, size: i32) -> HICON {
 }
 type LoginResult = Result<Account, String>;
 struct Ui {
+    checking: Option<std::process::Child>,
     owner_job: Option<owner::Job>,
     invitation: Option<String>,
     dedicated: Option<voice_client::dedicated::Dedicated>,
@@ -560,6 +562,9 @@ impl Ui {
         self.label(id + 3, &label);
         self.changed = Some(std::time::Instant::now());
     }
+    fn can_update(&self) -> bool {
+        self.pending.is_none() && !self.leaving && self.owner_job.is_none()
+    }
     unsafe fn update_button(&self) {
         let ready = self.updates.ready();
         ShowWindow(
@@ -578,10 +583,7 @@ impl Ui {
                 SW_HIDE
             },
         );
-        EnableWindow(
-            self.controls[UPDATE],
-            (self.call.is_none() && self.pending.is_none() && !self.monitoring) as i32,
-        );
+        EnableWindow(self.controls[UPDATE], (self.can_update()) as i32);
     }
     unsafe fn show(&mut self) {
         let logged = self.account.is_some();
@@ -685,7 +687,7 @@ impl Ui {
                 },
             );
         }
-        for id in (26..=34).chain([OFF, MANUAL, MODE_LABEL, MIC, SPEAKER, ECHO]) {
+        for id in (26..=34).chain([OFF, MANUAL, MODE_LABEL, MIC, SPEAKER, ECHO, SYSTEM_CHECK]) {
             ShowWindow(
                 self.controls[id],
                 if self.configuring { SW_SHOW } else { SW_HIDE },
@@ -845,6 +847,16 @@ impl Ui {
                 self.save();
             }
             MIC | SPEAKER if self.configuring => self.device_menu(Some(id)),
+            SYSTEM_CHECK if self.account.is_some() && self.checking.is_none() => {
+                match crate::health::manual() {
+                    Ok(child) => {
+                        self.checking = Some(child);
+                        EnableWindow(self.controls[SYSTEM_CHECK], 0);
+                        self.label(SYSTEM_CHECK, "检测中");
+                    }
+                    Err(_) => self.label(8, "无法启动系统自检，请检查客户端文件"),
+                }
+            }
             GEAR if self.account.is_some() => {
                 self.configuring = !self.configuring;
                 if self.configuring {
@@ -1155,9 +1167,29 @@ impl Ui {
                 }
             }
             UPDATE if self.updates.ready() => {
-                if self.call.is_none() && self.pending.is_none() && !self.monitoring {
-                    self.updates.request_restart();
-                    self.action(EXIT);
+                if !self.can_update() {
+                    return;
+                }
+                if self.call.is_some() || self.monitoring {
+                    let msg = if self.call.is_some() {
+                        "更新会短暂中断通话。登录恢复后将尝试重入原频道并保留闭麦状态。共享、观看和监听会停止，需手动重新开启。现在更新吗？"
+                    } else {
+                        "更新会停止麦克风监听并重启客户端。现在更新吗？"
+                    };
+                    if MessageBoxW(
+                        self.win,
+                        wide(msg).as_ptr(),
+                        wide("立即更新").as_ptr(),
+                        MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION,
+                    ) != IDYES
+                        || !self.can_update()
+                    {
+                        return;
+                    }
+                }
+                let call = self.account.as_ref().filter(|_| self.call.is_some());
+                if self.updates.request_restart(call, self.muted) {
+                    self.action(EXIT)
                 }
             }
             EXIT => {
@@ -1263,7 +1295,7 @@ impl Ui {
             .as_ptr(),
         );
         if self.updates.ready() {
-            let can_install = self.call.is_none() && self.pending.is_none() && !self.monitoring;
+            let can_install = self.can_update();
             AppendMenuW(
                 m,
                 if can_install { MF_STRING } else { MF_GRAYED },
@@ -1328,6 +1360,15 @@ impl Ui {
         );
     }
     unsafe fn tick(&mut self) {
+        if self
+            .checking
+            .as_mut()
+            .is_some_and(|p| !matches!(p.try_wait(), Ok(None)))
+        {
+            self.checking = None;
+            self.label(SYSTEM_CHECK, "自检");
+            EnableWindow(self.controls[SYSTEM_CHECK], 1);
+        }
         self.owner_tick();
         if !self.local
             && self.heartbeat.is_none()
@@ -1596,6 +1637,16 @@ impl Ui {
                 }
             }
             self.show();
+            if self.controls[21].is_null() {
+                if let Some(muted) = self
+                    .account
+                    .as_mut()
+                    .and_then(crate::update::windows::rejoin)
+                {
+                    self.muted = muted;
+                    self.action(JOIN);
+                }
+            }
             SetFocus(self.controls[if self.account.is_some() { JOIN } else { 22 }]);
         }
         if let Some(c) = &self.preview {
@@ -1753,6 +1804,12 @@ struct Manual {
 }
 
 pub fn run() {
+    if !matches!(
+        std::env::args().nth(1).as_deref(),
+        Some("--local-speaker" | "--local-listener" | "--check-startup")
+    ) {
+        crate::update::windows::startup();
+    }
     let mut fallback = None;
     if !matches!(
         std::env::args().nth(1).as_deref(),
@@ -1907,6 +1964,7 @@ fn run_window(saved: Option<Account>, fallback: &mut Option<Manual>) {
         });
         let probe = std::env::args().nth(1).as_deref() == Some("--check-startup");
         let mut ui = Ui {
+            checking: None,
             win,
             owner_job: None,
             invitation: None,
@@ -1973,9 +2031,8 @@ fn run_window(saved: Option<Account>, fallback: &mut Option<Manual>) {
             }
             let (class, flags) = match id {
                 SHIELD | CHANNEL | SHARE | WATCH | UPDATE | ECHO | MIC | SPEAKER | REGISTER
-                | LOGIN | JOIN | MUTE | MONITOR | LOGOUT | GEAR | OFF | MANUAL | PREV | NEXT => {
-                    ("BUTTON", WS_TABSTOP | BS_OWNERDRAW as u32)
-                }
+                | LOGIN | JOIN | MUTE | MONITOR | LOGOUT | GEAR | SYSTEM_CHECK | OFF | MANUAL
+                | PREV | NEXT => ("BUTTON", WS_TABSTOP | BS_OWNERDRAW as u32),
                 INPUT | OUTPUT | THRESHOLD | FIXED => {
                     ("msctls_trackbar32", WS_TABSTOP | TBS_NOTICKS)
                 }
@@ -2052,6 +2109,7 @@ fn run_window(saved: Option<Account>, fallback: &mut Option<Manual>) {
         }
         add(LOGIN, "登录并记住账号", 24, 389, 360, 48, FONT_PRIMARY);
         add(REGISTER, "粘贴邀请码", 264, 62, 120, 34, FONT_BUTTON);
+        add(SYSTEM_CHECK, "自检", 320, 16, 64, 32, FONT_BUTTON);
         add(LOGOUT, "注销", 320, 16, 64, 32, FONT_LABEL);
         add(SHIELD, "服主管理", 210, 16, 36, 32, FONT_BUTTON);
         add(GEAR, "音频设置", 254, 16, 58, 32, FONT_BUTTON);

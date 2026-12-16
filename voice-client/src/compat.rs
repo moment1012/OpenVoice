@@ -28,7 +28,8 @@ mod win {
         UI::WindowsAndMessaging::SetProcessDPIAware,
     };
 
-    pub static PUBLISH: LazyLock<Publishing> = LazyLock::new(|| unsafe {
+    pub static PUBLISH: LazyLock<Publishing> = LazyLock::new(|| publishing(*BUILD));
+    pub static BUILD: LazyLock<u32> = LazyLock::new(|| unsafe {
         // A build check avoids waking WinRT or the graphics driver in the
         // voice process. The worker also checks the real capture factories.
         type Version = unsafe extern "system" fn(*mut OSVERSIONINFOW) -> i32;
@@ -41,10 +42,10 @@ mod win {
             let version =
                 std::mem::transmute::<unsafe extern "system" fn() -> isize, Version>(proc);
             if version(&mut info) == 0 {
-                return publishing(info.dwBuildNumber);
+                return info.dwBuildNumber;
             }
         }
-        publishing(0)
+        0
     });
 
     // System-aware on all versions. This is equivalent to setting the
