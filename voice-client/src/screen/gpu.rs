@@ -66,22 +66,7 @@ impl Gpu {
             SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
             ..Default::default()
         };
-        let (mut dev, mut ctx, mut swap) = (None, None, None);
-        D3D11CreateDeviceAndSwapChain(
-            None,
-            D3D_DRIVER_TYPE_HARDWARE,
-            HMODULE::default(),
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-            None,
-            D3D11_SDK_VERSION,
-            surface.map(|_| &desc as *const _),
-            surface.map(|_| &mut swap as *mut _),
-            Some(&mut dev),
-            None,
-            Some(&mut ctx),
-        )?;
-        let dev = dev.unwrap();
-        let ctx = ctx.unwrap();
+        let (dev, ctx, swap) = media_api::device(surface.map(|_| &desc))?;
         let _ = ctx
             .cast::<ID3D11Multithread>()?
             .SetMultithreadProtected(true);
@@ -91,7 +76,7 @@ impl Gpu {
                 return Err(fail("窗口不可见或尺寸无效"));
             }
             let dx: IDXGIDevice = dev.cast()?;
-            let rt: IDirect3DDevice = CreateDirect3D11DeviceFromDXGIDevice(&dx)?.cast()?;
+            let rt: IDirect3DDevice = media_api::capture(&dx)?;
             let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
                 &rt,
                 DirectXPixelFormat::B8G8R8A8UIntNormalized,
@@ -103,9 +88,8 @@ impl Gpu {
         } else {
             (None, profile.width, profile.height)
         };
-        let (mut token, mut mgr) = (0, None);
-        MFCreateDXGIDeviceManager(&mut token, &mut mgr)?;
-        let mgr = mgr.unwrap();
+        let mut token = 0;
+        let mgr = media_api::manager(&mut token)?;
         mgr.ResetDevice(&dev, token)?;
         let vd = dev.cast()?;
         let input = Processor::new(&vd, iw, ih, profile.width, profile.height, profile.fps)?;
@@ -139,7 +123,7 @@ impl Gpu {
     }
     pub unsafe fn resize(&mut self, size: windows::Graphics::SizeInt32) -> Result<()> {
         let dx: IDXGIDevice = self.dev.cast()?;
-        let rt: IDirect3DDevice = CreateDirect3D11DeviceFromDXGIDevice(&dx)?.cast()?;
+        let rt: IDirect3DDevice = media_api::capture(&dx)?;
         self.capture.as_ref().unwrap().0.Recreate(
             &rt,
             DirectXPixelFormat::B8G8R8A8UIntNormalized,
@@ -207,14 +191,10 @@ impl Gpu {
         mgr: &IMFDXGIDeviceManager,
         profile: Profile,
     ) -> Result<IMFVideoSampleAllocatorEx> {
-        let mut raw = std::ptr::null_mut();
-        MFCreateVideoSampleAllocatorEx(&IMFVideoSampleAllocatorEx::IID, &mut raw)?;
-        let pool = IMFVideoSampleAllocatorEx::from_raw(raw);
+        let pool = media_api::allocator()?;
         pool.SetDirectXManager(mgr)?;
         let ty = codec::media(MFVideoFormat_NV12, 0, profile)?;
-        let mut attrs = None;
-        MFCreateAttributes(&mut attrs, 2)?;
-        let attrs = attrs.unwrap();
+        let attrs = media_api::attributes(2)?;
         attrs.SetUINT32(&MF_SA_D3D11_BINDFLAGS, D3D11_BIND_RENDER_TARGET.0 as u32)?;
         attrs.SetUINT32(&MF_SA_BUFFERS_PER_SAMPLE, 1)?;
         pool.InitializeSampleAllocatorEx(2, 4, &attrs, &ty)?;
@@ -289,9 +269,9 @@ impl Gpu {
         )?;
         let dst = out.unwrap();
         self.blit(&self.input, src, 0, &dst)?;
-        let b = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, &dst, 0, false)?;
+        let b = media_api::surface(&dst)?;
         b.SetCurrentLength(b.GetMaxLength()?)?;
-        let s = MFCreateSample()?;
+        let s = media_api::sample()?;
         s.AddBuffer(&b)?;
         Ok(s)
     }

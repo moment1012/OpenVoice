@@ -5,7 +5,7 @@ pub struct Encoder {
     pub credits: u32,
 }
 pub unsafe fn media(sub: GUID, kbps: u32, profile: Profile) -> Result<IMFMediaType> {
-    let t = MFCreateMediaType()?;
+    let t = media_api::media_type()?;
     t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
     t.SetGUID(&MF_MT_SUBTYPE, &sub)?;
     t.SetUINT64(
@@ -49,11 +49,11 @@ impl Encoder {
             guidMajorType: MFMediaType_Video,
             guidSubtype: sub,
         };
-        MFTEnumEx(
+        media_api::enumerate(
             MFT_CATEGORY_VIDEO_ENCODER,
             MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
-            Some(&ty(MFVideoFormat_NV12)),
-            Some(&ty(MFVideoFormat_H264)),
+            &ty(MFVideoFormat_NV12),
+            &ty(MFVideoFormat_H264),
             &mut ptr,
             &mut n,
         )?;
@@ -152,8 +152,8 @@ pub unsafe fn output(t: &IMFTransform) -> Result<Option<IMFSample>> {
         & ((MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0) as u32)
         == 0
     {
-        let s = MFCreateSample()?;
-        s.AddBuffer(&MFCreateAlignedMemoryBuffer(
+        let s = media_api::sample()?;
+        s.AddBuffer(&media_api::aligned(
             info.cbSize.max(4_194_304),
             info.cbAlignment.saturating_sub(1),
         )?)?;

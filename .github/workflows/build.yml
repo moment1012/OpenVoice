@@ -30,6 +30,8 @@ jobs:
         run: |
           cargo build --offline --release --locked --bin voice-server --example verify --example load
           cargo build --offline --release --locked --target x86_64-pc-windows-gnu -p voice-client --bin voice-client
+      - name: Check optional screen imports
+        run: sh scripts/check-startup.sh
       - name: Test workspace and local channels
         run: |
           export OPEN_VOICE_TEST_EXE="$PWD/target/x86_64-pc-windows-gnu/release/voice-client.exe"

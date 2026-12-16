@@ -1452,8 +1452,8 @@ impl Ui {
                 worker.cancel(id);
                 self.label(
                     8,
-                    if result.is_err() {
-                        "选择失败，请重试"
+                    if let Err(reason) = &result {
+                        reason.as_str()
                     } else if self.screen.is_some() {
                         "已取消切换，原共享继续"
                     } else {
@@ -1787,12 +1787,15 @@ fn run_window(saved: Option<Account>, fallback: &mut Option<Manual>) {
     struct Apartment;
     impl Drop for Apartment {
         fn drop(&mut self) {
-            unsafe { windows::Win32::System::WinRT::RoUninitialize() }
+            unsafe { windows::Win32::System::Com::CoUninitialize() }
         }
     }
     unsafe {
-        use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_SINGLETHREADED};
-        let _apartment = RoInitialize(RO_INIT_SINGLETHREADED).ok().map(|_| Apartment);
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+        let _apartment = CoInitializeEx(None, COINIT_APARTMENTTHREADED)
+            .ok()
+            .ok()
+            .map(|_| Apartment);
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
         let common = INITCOMMONCONTROLSEX {
             dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,

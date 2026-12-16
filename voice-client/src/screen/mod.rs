@@ -62,6 +62,7 @@ use windows::{
 };
 use windows_core::{Result, *};
 mod gpu;
+mod media_api;
 mod sound;
 pub use sound::VOLUME;
 
@@ -376,7 +377,7 @@ fn connect(
     }
     let rx = net::workers(ws, media.clone(), state.clone(), publish);
     let result = unsafe {
-        MFStartup(MF_VERSION, MFSTARTUP_FULL).map_err(|e| e.to_string())?;
+        media_api::startup().map_err(|e| e.to_string())?;
         let _ = windows::Win32::Media::timeBeginPeriod(1);
         let result = if publish {
             broadcast(
@@ -391,7 +392,7 @@ fn connect(
             watch(&state, &rx, info, viewer.as_ref().unwrap(), profile)
         };
         let _ = windows::Win32::Media::timeEndPeriod(1);
-        let _ = MFShutdown();
+        let _ = media_api::shutdown();
         result
     };
     if state.stop.load(Ordering::Acquire) && result.is_ok() {
@@ -778,13 +779,13 @@ unsafe fn watch(
         }
         let d = decoder.as_ref().unwrap();
         let n = body.len();
-        let buf = MFCreateMemoryBuffer(n as u32)?;
+        let buf = media_api::buffer(n as u32)?;
         let mut ptr = std::ptr::null_mut();
         buf.Lock(&mut ptr, None, None)?;
         std::ptr::copy_nonoverlapping(body.as_ptr(), ptr, n);
         buf.Unlock()?;
         buf.SetCurrentLength(n as u32)?;
-        let sample = MFCreateSample()?;
+        let sample = media_api::sample()?;
         sample.AddBuffer(&buf)?;
         sample.SetSampleTime(pts)?;
         sample.SetSampleDuration(profile.period())?;

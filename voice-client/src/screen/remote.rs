@@ -137,13 +137,24 @@ impl Remote {
         self.command(Command::Pick(id, owner))?;
         Ok(id)
     }
-    pub fn poll(&self, id: u64) -> Option<Result<Option<String>, ()>> {
+    pub fn poll(&self, id: u64) -> Option<Result<Option<String>, String>> {
         loop {
             match self.picks.try_recv() {
-                Ok((n, result)) if id == n => return Some(result),
+                Ok((n, result)) if id == n => {
+                    return Some(result.map_err(|_| "选择失败，请重试".to_string()))
+                }
                 Ok(_) => continue,
                 Err(mpsc::TryRecvError::Empty) => return None,
-                Err(_) => return Some(Err(())),
+                Err(_) => {
+                    // A startup failure arrives as Done before the picker channel
+                    // closes. Active shares still need Done in the normal UI loop.
+                    if !self.active.get() {
+                        if let Ok(Err(reason)) = self.done.try_recv() {
+                            return Some(Err(reason));
+                        }
+                    }
+                    return Some(Err("共享进程已退出".into()));
+                }
             }
         }
     }

@@ -34,6 +34,10 @@ pub fn run() {
     if pid == 0 || pid == std::process::id() || VOICE_PID.set(pid).is_err() {
         return;
     }
+    if let Err(reason) = super::media_api::check() {
+        let _ = reply(Reply::Done(Err(reason)));
+        return;
+    }
     let (tx, rx) = mpsc::sync_channel(32);
     thread::spawn(move || {
         let mut pipe = io::stdin().lock();
@@ -50,7 +54,7 @@ pub fn run() {
             dwICC: ICC_BAR_CLASSES,
         });
         RoInitialize(RO_INIT_SINGLETHREADED)
-            .map_err(|e| e.to_string())
+            .map_err(|e| format!("屏幕共享无法初始化 WinRT ({:08X})", e.code().0))
             .and_then(|_| {
                 let result = pump(rx);
                 RoUninitialize();
@@ -133,6 +137,7 @@ unsafe fn pump(rx: mpsc::Receiver<Command>) -> Outcome<()> {
                 Command::Pick(id, hwnd)
                     if pending.is_none() && share.as_ref().is_none_or(|s| s.publish) =>
                 {
+                    super::media_api::check_capture()?;
                     let open = Owner::new(hwnd).and_then(|owner| {
                         Picker::open(owner.0)
                             .map(|p| (id, p, owner))
