@@ -28,6 +28,17 @@ mod net;
 mod window;
 
 mod timing;
+mod worker;
+pub use worker::run as run_worker;
+mod remote;
+pub use remote::Remote;
+const ALLOW_WATCH: bool = true;
+fn worker_mark(_event: &'static str) {}
+fn worker_command() -> std::io::Result<std::process::Command> {
+    let mut c = std::process::Command::new(std::env::current_exe()?);
+    c.arg("--screen-worker");
+    Ok(c)
+}
 use std::{mem::ManuallyDrop as MD, time::Duration};
 use windows::{
     Graphics::{
@@ -197,13 +208,16 @@ impl Share {
     pub fn resume(&self) {
         self.state.paused.store(false, Ordering::Release);
     }
-    pub fn roster(&self, peers: &[(u32, String, bool)]) {
-        *self.state.peers.lock().unwrap() = peers.iter().map(|x| x.0).collect();
+    pub fn stop(mut self) -> Receiver<Outcome<()>> {
+        std::mem::replace(&mut self.done, mpsc::channel().1)
+    }
+    pub fn roster(&self, peers: Vec<u32>) {
+        *self.state.peers.lock().unwrap() = peers;
     }
     pub fn start(
         a: Account,
         source: Option<GraphicsCaptureItem>,
-        peers: &[(u32, String, bool)],
+        peers: Vec<u32>,
         host: u32,
     ) -> Self {
         let publish = source.is_some();
@@ -544,7 +558,7 @@ impl Capture {
         let enc = codec::Encoder::new(&g.mgr, kbps, profile)?;
         let cfg = Self::configuration(&enc)?;
         let audio = system_sound
-            .then(|| sound::Audio::start(std::process::id()))
+            .then(|| sound::Audio::start(worker::voice_pid()))
             .transpose()
             .map_err(|e| fail(&format!("无法排除语音，已停止共享 {e}")))?;
         let (tx, frames) = mpsc::sync_channel(1);

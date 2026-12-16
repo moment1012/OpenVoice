@@ -20,6 +20,8 @@ mod rate;
 #[cfg(windows)]
 mod screen;
 #[cfg(any(windows, test))]
+mod screen_ipc;
+#[cfg(any(windows, test))]
 mod settings;
 #[cfg(any(windows, test))]
 mod share_audio;
@@ -35,6 +37,10 @@ fn wide(s: &str) -> Vec<u16> {
 }
 #[cfg(windows)]
 fn main() {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--screen-worker")) {
+        screen::run_worker();
+        return;
+    }
     if !update::windows::installer() {
         #[cfg(feature = "memory-diag")]
         let worker = match memory::start() {

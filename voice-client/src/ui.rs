@@ -1,3 +1,4 @@
+use crate::screen::Remote;
 use crate::{
     api::{Account, EXPIRED},
     audio::{Call, Notice},
@@ -5,6 +6,7 @@ use crate::{
     settings::{Close, Settings},
     wide,
 };
+use std::rc::Rc;
 use std::{
     ptr::{null, null_mut},
     sync::mpsc::{self, Receiver, TryRecvError},
@@ -217,8 +219,8 @@ struct Ui {
     refresh: Instant,
     heartbeat: Option<Receiver<Result<Vec<serde_json::Value>, String>>>,
 
-    picker: Option<crate::screen::Picker>,
-    screen: Option<crate::screen::Share>,
+    picker: Option<(Rc<Remote>, u64)>,
+    screen: Option<Rc<Remote>>,
     online: bool,
     win: HWND,
     controls: [HWND; COUNT],
@@ -975,9 +977,9 @@ impl Ui {
                         self.picker = None;
                         self.label(8, "共享连接已停止");
                     } else if s.publish && id == WATCH && self.picker.is_none() {
-                        match crate::screen::Picker::open(self.win) {
+                        match s.pick(self.win as isize) {
                             Ok(p) => {
-                                self.picker = Some(p);
+                                self.picker = Some((s.clone(), p));
                                 self.label(8, "选择新的共享画面");
                             }
                             Err(e) => self.label(8, &format!("无法切换 · {e}")),
@@ -1014,7 +1016,9 @@ impl Ui {
                         let a = self.account.as_mut().unwrap();
                         a.system_sound = sound == 0;
                         a.quality = choices[i];
-                        match crate::screen::Picker::open(self.win) {
+                        match Remote::new(true)
+                            .and_then(|s| s.pick(self.win as isize).map(|id| (s, id)))
+                        {
                             Ok(p) => {
                                 self.picker = Some(p);
                                 self.label(8, "请选择共享窗口或显示器");
@@ -1022,12 +1026,15 @@ impl Ui {
                             Err(e) => self.label(8, &format!("无法选择窗口 · {e}")),
                         }
                     } else if let Some(host) = self.watch_target() {
-                        self.screen = Some(crate::screen::Share::start(
-                            a.clone(),
-                            None,
-                            &self.peers,
-                            host,
-                        ));
+                        let Ok(worker) = Remote::new(false) else {
+                            self.label(8, "无法启动观看进程");
+                            return;
+                        };
+                        if worker.start(a, None, &self.peers, host).is_err() {
+                            self.label(8, "无法连接观看进程");
+                            return;
+                        }
+                        self.screen = Some(worker);
                         self.label(8, "正在连接共享服务器…");
                     }
                 }
@@ -1330,6 +1337,8 @@ impl Ui {
                 Ok(list) => {
                     if let Some(a) = self.account.as_mut() {
                         if a.channel >= list.len() {
+                            self.picker = None;
+                            self.screen = None;
                             a.channel = 0;
                         }
                         {
@@ -1420,59 +1429,51 @@ impl Ui {
                 self.render_peers();
             }
         }
-        if let Some(result) = self.picker.as_ref().and_then(|p| p.poll()) {
-            self.picker = None;
-            match result {
-                Ok(Some(item)) if self.online && !self.leaving => {
-                    let title = item
-                        .DisplayName()
-                        .map(|n| n.to_string())
-                        .unwrap_or_else(|_| "所选画面".into());
-                    let text=format!("共享「{title}」给当前及随后加入的频道成员？\n\n即使只选一个窗口，其他应用的声音也会共享。仅排除本客户端声音。");
-                    if MessageBoxW(
+        if let Some(result) = self.picker.as_ref().and_then(|(p, id)| p.poll(*id)) {
+            let (worker, id) = self.picker.take().unwrap();
+            let mut confirmed = false;
+            if let Ok(Some(title)) = &result {
+                if self.online && !self.leaving {
+                    let sound = if self.account.as_ref().is_some_and(|a| a.system_sound) {
+                        "包含其他应用的声音，排除本客户端通话。"
+                    } else {
+                        "仅共享画面。"
+                    };
+                    let text = format!("共享「{title}」给当前及随后加入的频道成员？\n\n{sound}");
+                    confirmed = MessageBoxW(
                         self.win,
                         wide(&text).as_ptr(),
-                        wide("共享画面与系统声音").as_ptr(),
+                        wide("确认共享").as_ptr(),
                         MB_YESNO | MB_DEFBUTTON2 | MB_ICONINFORMATION,
-                    ) == IDYES
-                    {
-                        if let Some(s) = &self.screen {
-                            if s.publish && s.switch(item).is_err() {
-                                self.label(8, "切换失败，保留原画面");
-                            }
-                        } else if let Some(a) = &self.account {
-                            self.screen = Some(crate::screen::Share::start(
-                                a.clone(),
-                                Some(item),
-                                &self.peers,
-                                0,
-                            ));
-                            self.label(8, "正在连接共享服务器…");
-                        }
-                    } else {
-                        self.label(
-                            8,
-                            if self.screen.is_some() {
-                                "已取消切换，原共享继续"
-                            } else {
-                                "已取消共享"
-                            },
-                        );
-                    }
+                    ) == IDYES;
                 }
-                Ok(_) => self.label(
+            }
+            if !confirmed {
+                worker.cancel(id);
+                self.label(
                     8,
-                    if self.screen.is_some() {
+                    if result.is_err() {
+                        "选择失败，请重试"
+                    } else if self.screen.is_some() {
                         "已取消切换，原共享继续"
                     } else {
                         "已取消共享"
                     },
-                ),
-                Err(e) => self.label(8, &format!("选择失败 · {e}")),
+                );
+            } else if let Some(s) = &self.screen {
+                if !Rc::ptr_eq(s, &worker) || s.switch(id).is_err() {
+                    self.label(8, "切换失败，保留原画面");
+                }
+            } else if let Some(a) = &self.account {
+                if worker.start(a, Some(id), &self.peers, 0).is_ok() {
+                    self.screen = Some(worker);
+                    self.label(8, "正在连接共享服务器…");
+                } else {
+                    self.label(8, "共享进程启动失败，请重试");
+                }
             }
             self.screen_controls();
         }
-
         if let Some(s) = &self.screen {
             while let Ok(status) = s.status.try_recv() {
                 self.label(8, &status);
@@ -1620,6 +1621,9 @@ impl Ui {
                 Notice::Status(s) => {
                     if let Some(s) = &self.screen {
                         s.pause();
+                        if let Some((worker, id)) = &self.picker {
+                            worker.cancel(*id);
+                        }
                     }
                     self.picker = None;
                     self.online = false;
@@ -2222,6 +2226,7 @@ fn run_window(saved: Option<Account>, fallback: &mut Option<Manual>) {
                 }
             }
         }
+        ui.picker = None;
         ui.screen = None;
         if ui.changed.is_some() || ui.settings.share_volume != crate::screen::VOLUME.percent() {
             ui.settings.share_volume = crate::screen::VOLUME.percent();

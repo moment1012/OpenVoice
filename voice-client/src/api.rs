@@ -60,6 +60,38 @@ fn trust_path(addr: &str) -> Option<std::path::PathBuf> {
     )
 }
 impl Account {
+    pub fn screen_login(&self) -> crate::screen_ipc::Login {
+        crate::screen_ipc::Login {
+            host: self.endpoint.scope(),
+            id: self.id,
+            token: self.token.clone(),
+            channel: self.channel,
+            quality: self.quality,
+            sound: self.system_sound,
+        }
+    }
+    pub fn for_screen(login: crate::screen_ipc::Login) -> Result<Self, String> {
+        let (endpoint, invitation) = Endpoint::parse(&login.host)?;
+        if invitation.is_some()
+            || endpoint.pin.is_none()
+            || endpoint.scope() != login.host
+            || key(&login.token).is_none()
+        {
+            return Err(BAD.into());
+        }
+        Ok(Self {
+            host: endpoint.addr(),
+            endpoint,
+            id: login.id,
+            name: String::new(),
+            token: login.token,
+            channel: login.channel,
+            channels: vec![],
+            system_sound: login.sound,
+            quality: login.quality,
+        })
+    }
+
     pub fn owner(&self) -> bool {
         self.channels.first().is_some_and(|c| c["owner"] == true)
     }
