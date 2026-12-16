@@ -6,3 +6,13 @@
 **/users.json
 **/invite
 **/identity.der
+**/access.json
+**/packages.json
+**/traffic.json
+**/channels.json
+**/config.toml
+**/*.tmp
+*.wav
+*.exe
+.env
+.env.*
