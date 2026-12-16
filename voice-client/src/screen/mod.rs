@@ -544,7 +544,7 @@ impl Capture {
         let enc = codec::Encoder::new(&g.mgr, kbps, profile)?;
         let cfg = Self::configuration(&enc)?;
         let audio = system_sound
-            .then(|| sound::Audio::start())
+            .then(|| sound::Audio::start(std::process::id()))
             .transpose()
             .map_err(|e| fail(&format!("无法排除语音，已停止共享 {e}")))?;
         let (tx, frames) = mpsc::sync_channel(1);
@@ -555,6 +555,7 @@ impl Capture {
         }))?;
         // Windows enforces consent and may retain the border even on success.
         let _ = session.SetIsBorderRequired(false);
+        g.limit_capture();
         session.StartCapture()?;
         Ok(Self {
             g,
@@ -641,7 +642,14 @@ impl Capture {
                     self.key = pts + 10_000_000;
                 }
                 let s = self.g.convert(&f, pts)?;
-                self.enc.transform.ProcessInput(0, &s, 0)?;
+                if let Err(error) = self.enc.transform.ProcessInput(0, &s, 0) {
+                    if !self.g.pooled || error.code() == MF_E_NOTACCEPTING {
+                        return Err(error);
+                    }
+                    self.g.disable_pool();
+                    let fallback = self.g.convert(&f, pts)?;
+                    self.enc.transform.ProcessInput(0, &fallback, 0)?;
+                }
                 self.enc.credits -= 1;
                 self.next = timing::next(pts, self.next, self.g.profile.period());
             }

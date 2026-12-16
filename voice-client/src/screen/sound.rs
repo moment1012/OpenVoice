@@ -18,8 +18,10 @@ pub struct Audio {
     capture: IAudioCaptureClient,
 }
 impl Audio {
-    pub unsafe fn start() -> Result<Self> {
-        let pid = std::process::id();
+    pub unsafe fn start(pid: u32) -> Result<Self> {
+        if pid == 0 {
+            return Err(E_INVALIDARG.into());
+        }
         let mut params = AUDIOCLIENT_ACTIVATION_PARAMS {
             ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
             Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {

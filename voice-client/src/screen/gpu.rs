@@ -8,6 +8,9 @@ pub struct Gpu {
     ctx: ID3D11VideoContext,
     vd: ID3D11VideoDevice,
     pub size: (i32, i32),
+    // Samples return to the allocator only after the asynchronous MFT releases them.
+    allocator: Option<IMFVideoSampleAllocatorEx>,
+    pub pooled: bool,
     input: Processor,
     output: Processor,
 }
@@ -114,7 +117,10 @@ impl Gpu {
             profile.height,
             profile.fps,
         )?;
-        Ok(Self {
+        let allocator = source.and_then(|_| Self::allocator(&mgr, profile).ok());
+        let gpu = Self {
+            allocator,
+            pooled: false,
             profile,
             dev,
             mgr,
@@ -125,7 +131,11 @@ impl Gpu {
             size: (iw as i32, ih as i32),
             input,
             output,
-        })
+        };
+        if source.is_some() {
+            gpu.configure_blit();
+        }
+        Ok(gpu)
     }
     pub unsafe fn resize(&mut self, size: windows::Graphics::SizeInt32) -> Result<()> {
         let dx: IDXGIDevice = self.dev.cast()?;
@@ -145,6 +155,7 @@ impl Gpu {
             self.profile.fps,
         )?;
         self.size = (size.Width, size.Height);
+        self.configure_blit();
         Ok(())
     }
     unsafe fn blit(
@@ -182,31 +193,35 @@ impl Gpu {
         MD::drop(&mut stream.pInputSurface);
         result
     }
-    pub unsafe fn convert(&self, frame: &Direct3D11CaptureFrame, pts: i64) -> Result<IMFSample> {
-        let src: ID3D11Texture2D = frame
-            .Surface()?
-            .cast::<IDirect3DDxgiInterfaceAccess>()?
-            .GetInterface()?;
+    pub fn limit_capture(&self) -> bool {
+        let Some((_, session)) = &self.capture else {
+            return false;
+        };
+        // Leave 1 ms for presentation jitter. The PTS gate enforces the exact cap.
+        let interval = windows::Foundation::TimeSpan {
+            Duration: self.profile.period() - 10_000,
+        };
+        session.SetMinUpdateInterval(interval).is_ok()
+    }
+    unsafe fn allocator(
+        mgr: &IMFDXGIDeviceManager,
+        profile: Profile,
+    ) -> Result<IMFVideoSampleAllocatorEx> {
+        let mut raw = std::ptr::null_mut();
+        MFCreateVideoSampleAllocatorEx(&IMFVideoSampleAllocatorEx::IID, &mut raw)?;
+        let pool = IMFVideoSampleAllocatorEx::from_raw(raw);
+        pool.SetDirectXManager(mgr)?;
+        let ty = codec::media(MFVideoFormat_NV12, 0, profile)?;
+        let mut attrs = None;
+        MFCreateAttributes(&mut attrs, 2)?;
+        let attrs = attrs.unwrap();
+        attrs.SetUINT32(&MF_SA_D3D11_BINDFLAGS, D3D11_BIND_RENDER_TARGET.0 as u32)?;
+        attrs.SetUINT32(&MF_SA_BUFFERS_PER_SAMPLE, 1)?;
+        pool.InitializeSampleAllocatorEx(2, 4, &attrs, &ty)?;
+        Ok(pool)
+    }
+    unsafe fn configure_blit(&self) {
         let profile = self.profile;
-        let mut out = None;
-        self.dev.CreateTexture2D(
-            &D3D11_TEXTURE2D_DESC {
-                Width: profile.width,
-                Height: profile.height,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: DXGI_FORMAT_NV12,
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                BindFlags: D3D11_BIND_RENDER_TARGET.0 as _,
-                ..Default::default()
-            },
-            None,
-            Some(&mut out),
-        )?;
-        let dst = out.unwrap();
         let (left, top, w, h) = super::fit::source(
             self.size.0,
             self.size.1,
@@ -233,13 +248,87 @@ impl Gpu {
                 },
             },
         );
-        self.blit(&self.input, &src, 0, &dst)?;
+    }
+    unsafe fn pooled_frame(
+        &self,
+        pool: &IMFVideoSampleAllocatorEx,
+        src: &ID3D11Texture2D,
+    ) -> Result<IMFSample> {
+        let sample = pool.AllocateSample()?;
+        let buffer = sample.GetBufferByIndex(0)?;
+        let surface: IMFDXGIBuffer = buffer.cast()?;
+        let mut raw = std::ptr::null_mut();
+        surface.GetResource(&ID3D11Texture2D::IID, &mut raw)?;
+        let dst = ID3D11Texture2D::from_raw(raw);
+        if surface.GetSubresourceIndex()? != 0 {
+            return Err(E_FAIL.into());
+        }
+        buffer.SetCurrentLength(buffer.GetMaxLength()?)?;
+        self.blit(&self.input, src, 0, &dst)?;
+        Ok(sample)
+    }
+    unsafe fn fresh_frame(&self, src: &ID3D11Texture2D) -> Result<IMFSample> {
+        let profile = self.profile;
+        let mut out = None;
+        self.dev.CreateTexture2D(
+            &D3D11_TEXTURE2D_DESC {
+                Width: profile.width,
+                Height: profile.height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_NV12,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                BindFlags: D3D11_BIND_RENDER_TARGET.0 as _,
+                ..Default::default()
+            },
+            None,
+            Some(&mut out),
+        )?;
+        let dst = out.unwrap();
+        self.blit(&self.input, src, 0, &dst)?;
         let b = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, &dst, 0, false)?;
         b.SetCurrentLength(b.GetMaxLength()?)?;
         let s = MFCreateSample()?;
         s.AddBuffer(&b)?;
+        Ok(s)
+    }
+    pub fn disable_pool(&mut self) {
+        self.allocator = None;
+        self.pooled = false;
+    }
+    pub unsafe fn convert(
+        &mut self,
+        frame: &Direct3D11CaptureFrame,
+        pts: i64,
+    ) -> Result<IMFSample> {
+        let src: ID3D11Texture2D = frame
+            .Surface()?
+            .cast::<IDirect3DDxgiInterfaceAccess>()?
+            .GetInterface()?;
+
+        self.pooled = false;
+        let s = if let Some(pool) = &self.allocator {
+            match self.pooled_frame(pool, &src) {
+                Ok(sample) => {
+                    self.pooled = true;
+                    sample
+                }
+                Err(err) => {
+                    // Never stall capture or overwrite a texture still in use.
+                    if err.code() != MF_E_SAMPLEALLOCATOR_EMPTY {
+                        self.disable_pool();
+                    }
+                    self.fresh_frame(&src)?
+                }
+            }
+        } else {
+            self.fresh_frame(&src)?
+        };
         s.SetSampleTime(pts)?;
-        s.SetSampleDuration(profile.period())?;
+        s.SetSampleDuration(self.profile.period())?;
         Ok(s)
     }
     pub unsafe fn show(&self, s: &IMFSample) -> Result<()> {
