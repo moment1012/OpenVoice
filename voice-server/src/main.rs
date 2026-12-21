@@ -2,6 +2,7 @@ mod accounts;
 mod api;
 mod bridge;
 mod channels;
+mod chat;
 mod gateway;
 mod identity;
 mod packages;
@@ -80,6 +81,7 @@ fn serve(path: &str, bind: &str, api_port: Option<u16>, public: Option<&str>) ->
         if let Some(tls) = public {
             let hub = share::Hub::start(
                 directory.clone(),
+                grants.clone(),
                 UdpSocket::bind((socket.local_addr()?.ip(), voice_server::screen::PORT))?,
             );
             gateway::start(

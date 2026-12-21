@@ -9,19 +9,34 @@ use voice_server::screen::{Join, Link, PORT};
 pub struct Media {
     socket: UdpSocket,
     link: Mutex<Link>,
-    serial: std::sync::atomic::AtomicU32,
+    serial: [std::sync::atomic::AtomicU32; 5],
 }
 impl Media {
-    pub fn send(&self, data: &[u8]) -> Result<()> {
-        let id = self.serial.fetch_add(1, Ordering::Relaxed);
+    pub fn send(&self, tier: usize, data: &[u8]) -> Result<()> {
+        let id = self.serial[tier].fetch_add(1, Ordering::Relaxed);
         let mut burst = 0;
+        // Account for time spent sealing packets so 20 Mbps plus FEC
+        // stays within the sender's pacing budget under load.
+        let mut deadline = Instant::now();
         crate::stream_buffer::interleave(id, data, |b| {
             if burst == 4 {
-                thread::sleep(Duration::from_millis(1));
+                deadline += Duration::from_millis(1);
+                let delay = deadline.saturating_duration_since(Instant::now());
+                if !delay.is_zero() {
+                    thread::sleep(delay);
+                } else if deadline.elapsed() > Duration::from_millis(1) {
+                    deadline = Instant::now();
+                }
                 burst = 0
             }
             burst += 1;
-            self.datagram(b)
+            if tier == 0 {
+                return self.datagram(b);
+            }
+            let mut tagged = [0u8; 1200];
+            tagged[0] = 0x80 | tier as u8;
+            tagged[1..b.len()].copy_from_slice(&b[1..]);
+            self.datagram(&tagged[..b.len()])
         })
         .map_err(|_| fail("UDP 发送失败"))
     }
@@ -57,7 +72,7 @@ impl Media {
         let media = Self {
             socket,
             link: Mutex::new(link),
-            serial: 1.into(),
+            serial: std::array::from_fn(|_| 1.into()),
         };
         let mut buf = [0; 1201];
         for _ in 0..10 {
@@ -141,9 +156,8 @@ pub fn workers(
         while !state.stop.load(Ordering::Acquire) {
             let mut b = vec![if publish { b't' } else { b'W' }];
             if publish {
-                for id in state.session.peers.lock().unwrap().iter() {
-                    b.extend(id.to_le_bytes())
-                }
+                b.push(b'L');
+                b.push(state.failed.load(Ordering::Acquire));
             }
             if !publish {
                 let n = state.received.swap(0, Ordering::Relaxed);
@@ -158,7 +172,16 @@ pub fn workers(
                 state.session.stop.store(true, Ordering::Release);
                 break;
             }
-            if reply.len() != (if publish { 8 } else { 2 }) || reply[0] != b'K' {
+            if !publish && reply == b"FULL" {
+                state.failed.store(1, Ordering::Release);
+                break;
+            }
+            if !(if publish {
+                matches!(reply.len(), 8 | 9)
+            } else {
+                reply.len() == 2
+            }) || reply[0] != b'K'
+            {
                 break;
             }
             if publish && tx.try_send(reply).is_err() {
@@ -181,27 +204,47 @@ pub fn workers(
 }
 
 // Keep paced packet bursts off the GPU capture thread. Backpressure limits latency and memory.
-pub struct Sender(mpsc::SyncSender<Vec<u8>>);
+pub struct Sender {
+    lanes: [Option<mpsc::SyncSender<Vec<u8>>>; 5],
+    media: Arc<Media>,
+    state: Arc<State>,
+}
 impl Sender {
     pub fn start(media: Arc<Media>, state: Arc<State>) -> Self {
-        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(6);
-        thread::spawn(move || {
-            while let Ok(data) = rx.recv() {
-                if state.stop.load(Ordering::Acquire)
-                    || state.session.paused.load(Ordering::Acquire)
-                    || state.session.stop.load(Ordering::Acquire)
-                {
-                    break;
-                }
-                if media.send(&data).is_err() {
-                    state.stop.store(true, Ordering::Release);
-                    break;
-                }
-            }
-        });
-        Self(tx)
+        Self {
+            lanes: Default::default(),
+            media,
+            state,
+        }
     }
-    pub fn send(&self, b: Vec<u8>) -> Result<()> {
-        self.0.send(b).map_err(|_| fail("共享 UDP 连接中断"))
+    pub fn retain(&mut self, mask: u8) {
+        for (i, lane) in self.lanes.iter_mut().enumerate() {
+            if mask & (1 << i) == 0 {
+                *lane = None;
+            }
+        }
+    }
+    pub fn send(&mut self, tier: usize, b: Vec<u8>) -> Result<()> {
+        let lane = self.lanes[tier].get_or_insert_with(|| {
+            let media = self.media.clone();
+            let state = self.state.clone();
+            let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(6);
+            thread::spawn(move || {
+                while let Ok(data) = rx.recv() {
+                    if state.stop.load(Ordering::Acquire)
+                        || state.session.paused.load(Ordering::Acquire)
+                        || state.session.stop.load(Ordering::Acquire)
+                    {
+                        break;
+                    }
+                    if media.send(tier, &data).is_err() {
+                        state.stop.store(true, Ordering::Release);
+                        break;
+                    }
+                }
+            });
+            tx
+        });
+        lane.send(b).map_err(|_| fail("共享 UDP 连接中断"))
     }
 }

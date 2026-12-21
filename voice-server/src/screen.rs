@@ -2,6 +2,38 @@
 use crate::{random, Key, Packet, Session};
 use std::collections::BTreeMap;
 pub const PORT: u16 = 47004;
+/// Combined video budget per broadcast, excluding audio, FEC and headers.
+pub const MAX_VIDEO_KBPS: u32 = 20_000;
+
+/// SUB5 appends the requested Mbps. Bit zero always means unrestricted source.
+pub const CAPS: [u8; 5] = [0, 20, 12, 8, 4];
+pub fn layer(cap: u8, ceiling: u32) -> Option<usize> {
+    let i = CAPS.iter().position(|v| *v == cap)?;
+    Some(if u32::from(cap) * 1000 >= ceiling {
+        0
+    } else {
+        i
+    })
+}
+
+pub fn layer_rate(i: usize, source: u32) -> u32 {
+    if i == 0 {
+        source
+    } else {
+        source.min(u32::from(CAPS[i]) * 1000)
+    }
+}
+
+#[test]
+fn viewer_limits() {
+    assert_eq!(CAPS.map(|c| layer(c, 12_000).unwrap()), [0, 0, 0, 3, 4]);
+    assert_eq!(
+        CAPS.map(|c| layer(c, MAX_VIDEO_KBPS).unwrap()),
+        [0, 0, 2, 3, 4]
+    );
+    assert_eq!(layer(7, 12_000), None);
+    assert_eq!(layer_rate(4, 2000), 2000);
+}
 pub struct Link {
     pub id: u32,
     pub sid: Session,

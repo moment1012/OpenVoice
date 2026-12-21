@@ -8,12 +8,11 @@ use std::{
         io::AsRawHandle,
     },
     path::PathBuf,
-    sync::OnceLock,
 };
 use windows_sys::Win32::Storage::FileSystem::*;
 
 type Id = (u32, u32, u32);
-static IMAGE: OnceLock<Id> = OnceLock::new();
+
 fn invalid() -> io::Error {
     io::Error::other("client file changed")
 }
@@ -116,11 +115,11 @@ impl Paths {
         probe: impl FnOnce(&Path) -> bool,
         start: impl FnOnce(&Path) -> io::Result<()>,
     ) -> io::Result<()> {
-        self.clean()?;
         let original = lock(&self.target, true)?;
         if identity(&original)? != id {
             return Err(invalid());
         }
+        self.clean()?;
         let before = transfer(&original, io::sink(), LIMIT)?.1;
         if write_new(&self.new, data)? != release.digest {
             let _ = fs::remove_file(&self.new);
@@ -180,6 +179,35 @@ impl Paths {
     }
 }
 
+// Older clients launch the signed replacement as a temporary process.
+// Check the expected old digest and use the same no-clobber transaction.
+pub(super) fn legacy(
+    target: &Path,
+    previous: [u8; 32],
+    mut data: fs::File,
+    start: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    let original = lock(target, false)?;
+    if transfer(&original, io::sink(), LIMIT)?.1 != previous {
+        return Err(invalid());
+    }
+    let id = identity(&original)?;
+    drop(original);
+    let (size, digest) = transfer(&data, io::sink(), LIMIT)?;
+    data.rewind()?;
+    Paths::new(target.to_owned())?.apply(
+        id,
+        &Release {
+            name: VERSION.into(),
+            size,
+            digest,
+        },
+        data,
+        super::windows::probe,
+        start,
+    )
+}
+
 // One-time migration: older clients already created this temporary copy.
 // Associate it with the exact successfully installed image before cleanup.
 pub(super) fn retire_legacy(helper: &Path, target: &Path) -> io::Result<()> {
@@ -197,21 +225,39 @@ pub(super) fn retire_legacy(helper: &Path, target: &Path) -> io::Result<()> {
         let _ = fs::remove_file(&paths.receipt);
         return Err(e);
     }
+    if let Some(flag) = pending() {
+        let _ = fs::File::create_new(flag);
+    }
     Ok(())
 }
 
-pub(super) fn init() -> io::Result<()> {
-    let paths = Paths::new(env::current_exe()?)?;
-    let _ = IMAGE.set(identity(&lock(&paths.target, true)?)?);
-    if paths.receipt.exists() && paths.clean().is_err() {
+// Exit-only updates may leave a locked backup. This flag stores no path or identity.
+pub(super) fn pending() -> Option<PathBuf> {
+    Some(PathBuf::from(env::var_os("LOCALAPPDATA")?).join(super::CLEANUP))
+}
+fn clear_pending() {
+    if let Some(path) = pending() {
+        let _ = fs::remove_file(path);
+    }
+}
+pub(super) fn cleanup() -> io::Result<()> {
+    let image = crate::image::Image::open()?;
+    let paths = Paths::new(image.path)?;
+    if !paths.receipt.is_file() {
+        return Ok(());
+    }
+    if paths.clean().is_err() {
         std::thread::spawn(move || {
             for _ in 0..3 {
                 std::thread::sleep(std::time::Duration::from_secs(2));
                 if paths.clean().is_ok() {
+                    clear_pending();
                     break;
                 }
             }
         });
+    } else {
+        clear_pending();
     }
     Ok(())
 }
@@ -222,13 +268,17 @@ pub(super) fn install(
     start: impl FnOnce(&Path) -> io::Result<()>,
 ) -> io::Result<()> {
     data.rewind()?;
-    Paths::new(env::current_exe()?)?.apply(
-        *IMAGE.get().ok_or_else(invalid)?,
-        release,
-        data,
-        super::windows::probe,
-        start,
-    )
+    let image = crate::image::Image::open()?;
+    let id = identity(&image.file)?;
+    let paths = Paths::new(image.path)?;
+    drop(image.file);
+    paths.apply(id, release, data, super::windows::probe, start)?;
+    if paths.receipt.exists() {
+        if let Some(flag) = pending() {
+            let _ = fs::File::create_new(flag);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -316,10 +366,18 @@ mod tests {
                 "--nocapture",
             ])
             .env("TEST_SWAP_ROOT", &root)
+            .env("LOCALAPPDATA", &root)
             .status()
             .unwrap();
         assert!(result.success());
+        assert_eq!(
+            file_hash(&p.target).unwrap(),
+            file_hash(&env::current_exe().unwrap()).unwrap()
+        );
+        fs::remove_file(&p.target).unwrap();
+        let p = Paths::new(root.join("新 路径 中文三 (3).EXE")).unwrap();
         p.clean().unwrap();
+        let _ = fs::remove_file(root.join(crate::update::CLEANUP));
         assert_eq!(
             file_hash(&p.target).unwrap(),
             file_hash(Path::new(&source)).unwrap()
@@ -335,7 +393,38 @@ mod tests {
             env::current_exe().unwrap().canonicalize().unwrap(),
             root.join("语音测试 (1).exe").canonicalize().unwrap()
         );
-        init().unwrap();
+        let initial = root.join("语音测试 (1).exe");
+        let renamed = root.join("新版 语音 二次 (2).exe");
+        let final_path = root.join("新 路径 中文三 (3).EXE");
+        fs::rename(&initial, &renamed).unwrap();
+        fs::write(&initial, b"not the client").unwrap();
+        assert_eq!(
+            crate::image::Image::open()
+                .unwrap()
+                .path
+                .canonicalize()
+                .unwrap(),
+            renamed.canonicalize().unwrap()
+        );
+        fs::rename(&renamed, &final_path).unwrap();
+        // Even an identical copy at the old name must never be selected.
+        fs::remove_file(&initial).unwrap();
+        fs::copy(&final_path, &initial).unwrap();
+        let backup_hash = file_hash(&initial).unwrap();
+        let image = crate::image::Image::open().unwrap();
+        assert_eq!(
+            image.path.canonicalize().unwrap(),
+            final_path.canonicalize().unwrap()
+        );
+        drop(image);
+        crate::image::test_services(&final_path);
+        assert!(crate::image::spawn("--list", |cmd| {
+            cmd.stdout(std::process::Stdio::null());
+        })
+        .unwrap()
+        .wait()
+        .unwrap()
+        .success());
         let mut data = fs::File::open(env::var_os("VOICE_TEST_EXE").unwrap()).unwrap();
         let (size, digest) = transfer(&data, io::sink(), LIMIT).unwrap();
         let release = Release {
@@ -343,6 +432,15 @@ mod tests {
             size,
             digest,
         };
-        install(&release, &mut data, |_| Ok(())).unwrap();
+        install(&release, &mut data, |path| {
+            assert_eq!(path.canonicalize()?, final_path.canonicalize()?);
+            assert!(Command::new(path)
+                .arg("--check-startup")
+                .status()?
+                .success());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(file_hash(&initial).unwrap(), backup_hash);
     }
 }

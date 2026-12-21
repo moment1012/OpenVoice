@@ -2,23 +2,29 @@
 
 **为开黑小队打造的超轻量语音软件。自己搭服，边聊边看队友打游戏。**
 
-Windows 客户端只有一个 **12.7 MiB** 的 EXE，解压即用。屏幕共享最高 **1080p 60 FPS**，支持游戏原声。在使用 systemd 的 Linux 主机上，解压后**一条命令就能搭服**，无需域名，局域网也能用。
+Windows 客户端只有一个 **12.8 MiB** 的 EXE，解压即用。屏幕共享最高 **1080p 60 FPS**，支持游戏原声。在使用 systemd 的 Linux 主机上，解压后**一条命令就能搭服**，无需域名，局域网也能用。
 
-[下载 Windows 客户端](https://github.com/moment1012/OpenVoice/releases/download/v0.4.1/open-voice-0.4.1-windows-x64.zip) · [下载 Linux 服务端](https://github.com/moment1012/OpenVoice/releases/download/v0.4.1/open-voice-0.4.1-linux-x64.tar.gz) · [部署与管理指南](docs/GUIDE.md) · [全部版本](https://github.com/moment1012/OpenVoice/releases)
+[下载 Windows 客户端](https://github.com/moment1012/OpenVoice/releases/latest) · [下载 Linux 服务端](https://github.com/moment1012/OpenVoice/releases/latest) · [部署与管理指南](docs/GUIDE.md) · [全部版本](https://github.com/moment1012/OpenVoice/releases)
 
 已有邀请码？解压 Windows 客户端，运行 `voice-client.exe`，点「粘贴邀请码」注册，再点「进入频道」。
 
 ## 轻到什么程度？
 
 - **屏幕共享按需启动。** 客户端使用 Rust 和 Windows 原生控件。只聊语音时，主程序就够了。选画面或开始观看时才启动独立进程，结束后自动退出，语音继续。
-- **五个人看，你也只上传一路画面。** 显卡负责 H.264 硬件编码，服务器把同一路视频转发给每位观众，无需转码。
+- **五个人看，你也只上传一路画面。** 默认由服务器转发原画。支持 H.265 硬件编码和 H.264 兼容路径，具备 VA-API 的服务器可选择开启按需转码。
 - **32 人同时开麦，服务端峰值内存约 24.6 MiB。** 另一组测试中，20 人开麦、其中 10 人观看一路模拟共享，峰值约 26.6 MiB。
 
 内存数据来自 v0.4.0 的 Linux 本机回环测试，每组 10 秒，服务端限用两个逻辑 CPU。测量的是服务端峰值常驻内存（RSS），不代表客户端占用或公网长期容量。[查看测试方法与结果](docs/TESTING.md#本机验收记录)
 
+右键队友名字可调节个人音量，点麦克风图标可在本机静音或恢复收听。
+
+## 不方便开麦时，发一条文字消息
+
+进入语音频道后点「文字聊天」，右侧展开聊天面板。点击输入区才启动独立的输入进程，收起聊天后退出。按回车发送，可以复制文字、打开网页链接。聊天只在当前频道可见，收起后保留未读数。服务器保留最近 30 天的记录。
+
 ## 共享游戏画面，也能分享游戏声音
 
-在支持采集的系统上，进入频道后点「共享屏幕」，选好画质和声音，再选择游戏窗口或整个显示器。朋友点「观看」即可加入，能全屏看，也能单独调整共享音量。
+在支持采集的系统上，进入频道后点「共享屏幕」，选好画质和声音，再选择游戏窗口或整个显示器。同一服务器的朋友进入任意语音频道后，点「观看」就能看新版发起的直播。多路直播可选频道和主播，能全屏看，也能单独调整共享音量。
 
 - **画面**　每个频道可有一人开播。默认 720p 30 FPS，最高 1080p 60 FPS。带宽紧张时自动降低画质，优先保障语音。不同频道可以同时开播。
 - **声音**　可选「仅共享画面」或「共享系统声音（排除通话）」。后者会排除 OpenVoice 的语音，朋友不会从直播里再听一遍自己的声音。开启系统声音后，即使只分享一个窗口，其他应用的声音也会传出去。
@@ -48,8 +54,8 @@ sudo sh deploy/install.sh
 
 ## 下载与使用说明
 
-- 当前版本为 [v0.4.1](https://github.com/moment1012/OpenVoice/releases/tag/v0.4.1)。Windows x64 客户端和 Linux x64 服务端解压后的可执行文件分别约 12.7 MiB 和 3.5 MiB。发起带系统声音的共享建议使用 Windows 11 和支持 H.264 硬件编码的显卡。旧版 Windows 可尝试兼容解码观看。[查看兼容性说明](docs/GUIDE.md#windows-x64-兼容性)
-- Windows 程序尚未签名，系统可能提示未知发布者。下载后可用 PowerShell 的 `Get-FileHash 文件名` 或 Linux 的 `sha256sum 文件名` 核对 [SHA256SUMS](https://github.com/moment1012/OpenVoice/releases/download/v0.4.1/SHA256SUMS)。本版默认关闭自动更新。
-- 账号由各自的服务器管理。语音和画面经服务器转发，服务器可读取媒体内容。请只加入可信服务器。
+- 本文介绍 [v0.4.20](docs/releases/v0.4.20.md)。发起带系统声音的共享建议使用 Windows 11 和支持硬件编码的显卡。观看 H.265 直播需要设备支持 H.265 解码。[查看兼容性说明](docs/GUIDE.md#windows-x64-兼容性)
+- Windows 程序尚未签名，系统可能提示未知发布者。下载后可用 PowerShell 的 `Get-FileHash 文件名` 或 Linux 的 `sha256sum 文件名` 核对 [SHA256SUMS](https://github.com/moment1012/OpenVoice/releases/latest)。本版默认关闭自动更新。
+- 账号由各自的服务器管理。语音和画面经服务器转发，服务器可读取媒体内容和频道消息。请只加入可信服务器。
 
-[部署与备份](docs/GUIDE.md) · [构建与测试](docs/TESTING.md) · [源码包](https://github.com/moment1012/OpenVoice/releases/download/v0.4.1/open-voice-0.4.1-source.tar.gz) · [Apache-2.0](LICENSE) · [模型与第三方许可](NOTICE.md)
+[部署与备份](docs/GUIDE.md) · [构建与测试](docs/TESTING.md) · [源码包](https://github.com/moment1012/OpenVoice/releases/latest) · [Apache-2.0](LICENSE) · [模型与第三方许可](NOTICE.md)

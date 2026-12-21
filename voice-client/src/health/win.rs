@@ -4,7 +4,6 @@ use sha2::{Digest, Sha256};
 use std::{
     env, fs, io,
     path::PathBuf,
-    process::Command,
     ptr::{null, null_mut},
     thread,
     time::{Duration, Instant},
@@ -153,9 +152,7 @@ fn probe() -> u32 {
     flags
 }
 fn inspect() -> u32 {
-    let Ok(mut child) =
-        env::current_exe().and_then(|exe| Command::new(exe).arg("--probe-environment").spawn())
-    else {
+    let Ok(mut child) = crate::image::spawn("--probe-environment", |_| {}) else {
         return UNKNOWN;
     };
     let start = Instant::now();
@@ -282,9 +279,7 @@ fn run(manual: bool) {
     }
 }
 pub fn manual() -> io::Result<std::process::Child> {
-    Command::new(env::current_exe()?)
-        .arg("--system-check")
-        .spawn()
+    crate::image::spawn("--system-check", |_| {})
 }
 pub fn dispatch() -> bool {
     match env::args_os().nth(1).as_deref().and_then(|s| s.to_str()) {
@@ -309,6 +304,20 @@ pub fn dispatch() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
+    #[test]
+    #[ignore]
+    fn renamed_probe() {
+        let Some(expected) = env::var_os("OV_TEST_RENAMED") else {
+            return;
+        };
+        assert_eq!(
+            env::current_exe().unwrap().canonicalize().unwrap(),
+            PathBuf::from(expected).canonicalize().unwrap()
+        );
+        crate::api::check_renamed_export();
+        assert_ne!(probe(), UNKNOWN);
+    }
     #[test]
     fn manual_probe_and_skip_without_repair() {
         let Some(source) = env::var_os("VOICE_TEST_EXE") else {

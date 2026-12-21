@@ -1,4 +1,4 @@
-//! Local administration and persistent, single-device login sessions.
+//! Local administration and persistent per-device login sessions.
 use crate::Result;
 use argon2::{password_hash::SaltString, Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
 use serde::{Deserialize, Serialize};
@@ -46,20 +46,63 @@ pub struct User {
     pub package: Option<Key>,
     pub id: u32,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    display: Option<String>,
     pub password_hash: String,
     pub enabled: bool,
-    pub session: Option<Key>,
+    // Read previous databases without invalidating saved logins.
+    #[serde(default, skip_serializing)]
+    session: Option<Key>,
+    #[serde(default)]
+    expires: u64,
+    #[serde(default)]
+    pub sessions: Vec<LoginSession>,
+}
+#[derive(Serialize, Deserialize)]
+pub struct LoginSession {
+    pub token: Key,
     pub expires: u64,
+    pub voice: Voice,
+}
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+pub enum Voice {
+    Idle,
+    Current,
+    Displaced,
 }
 impl User {
+    pub fn display(&self) -> &str {
+        self.display.as_deref().unwrap_or(&self.name)
+    }
+
     pub fn valid(&self, key: &Key, time: u64) -> bool {
-        self.enabled
-            && self.expires > time
-            && self.session.is_some_and(|s| bool::from(s.ct_eq(key)))
+        self.login(key, time).is_some()
+    }
+    pub fn login(&self, key: &Key, time: u64) -> Option<&LoginSession> {
+        self.sessions
+            .iter()
+            .find(|s| self.enabled && s.expires > time && bool::from(s.token.ct_eq(key)))
+    }
+    pub fn add_login(&mut self, token: Key, expires: u64, voice: Voice) {
+        let time = now();
+        self.sessions.retain(|s| s.expires > time);
+        // Bound stale credentials without evicting the device in voice.
+        if self.sessions.len() >= 8 {
+            let oldest = self
+                .sessions
+                .iter()
+                .position(|s| s.voice != Voice::Current)
+                .unwrap_or(0);
+            self.sessions.remove(oldest);
+        }
+        self.sessions.push(LoginSession {
+            token,
+            expires,
+            voice,
+        });
     }
     pub fn revoke(&mut self) {
-        self.session = None;
-        self.expires = 0;
+        self.sessions.clear();
     }
 }
 // Lock a separate inode so atomic rename cannot invalidate the lock.
@@ -179,6 +222,25 @@ impl Db {
             digest(&self.invite(false)?).ct_eq(&digest(&code)),
         ))
     }
+    pub fn display_taken(&self, id: u32, name: &str) -> bool {
+        let folded = name.to_lowercase();
+        self.users
+            .iter()
+            .any(|u| u.id != id && u.display().to_lowercase() == folded)
+    }
+    pub fn rename(&mut self, id: u32, display: &str) -> Result<bool> {
+        if self.display_taken(id, display) {
+            return Ok(false);
+        }
+        let u = self
+            .users
+            .iter_mut()
+            .find(|u| u.id == id)
+            .ok_or("unknown user")?;
+        u.display = Some(display.to_owned());
+        self.save()?;
+        Ok(true)
+    }
     pub fn insert(&mut self, name: String, password_hash: String) -> &mut User {
         let id = self.users.len() as u32 + 1;
         self.users.push(User {
@@ -187,7 +249,9 @@ impl Db {
             id,
             name,
             password_hash,
+            display: None,
             enabled: true,
+            sessions: Vec::new(),
             session: None,
             expires: 0,
         });
@@ -197,7 +261,13 @@ impl Db {
     pub fn open(dir: &Path) -> Result<Self> {
         let lock = private().create(true).open(dir.join("lock"))?;
         lock.lock()?;
-        let users: Vec<User> = serde_json::from_reader(File::open(dir.join("users.json"))?)?;
+        let mut users: Vec<User> = serde_json::from_reader(File::open(dir.join("users.json"))?)?;
+        for user in &mut users {
+            if let Some(token) = user.session.take() {
+                user.add_login(token, user.expires, Voice::Current);
+                user.expires = 0;
+            }
+        }
         if users.iter().filter(|u| u.owner).count() > 1
             || users.len() > 256
             || users
@@ -297,6 +367,9 @@ pub fn admin(dir: &Path, args: &[String]) -> Result<()> {
         return db.save();
     }
     let id = db.users.len() as u32 + 1;
+    if action == "add" && db.display_taken(0, name) {
+        return Err("duplicate display ID".into());
+    }
     let existing = db.users.iter_mut().find(|u| u.name == *name);
     if action == "add" {
         if existing.is_some() || id > 256 {

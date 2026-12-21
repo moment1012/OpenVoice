@@ -11,7 +11,6 @@ pub enum GainMode {
 }
 pub struct Volumes {
     threshold: AtomicU8,
-    meter: AtomicU8,
     mode: AtomicU8,
     fixed: AtomicU8,
     peers: [Level; 256],
@@ -23,7 +22,6 @@ impl Volumes {
     pub fn new([input, output, threshold]: [u8; 3]) -> Self {
         Self {
             threshold: AtomicU8::new(threshold.min(MAX_GATE)),
-            meter: AtomicU8::new(0),
             mode: AtomicU8::new(GainMode::Off as u8),
             fixed: AtomicU8::new(6),
             peers: std::array::from_fn(|_| Level::new(100)),
@@ -63,10 +61,6 @@ impl Volumes {
     pub fn threshold_db(&self) -> Option<i16> {
         let p = self.threshold.load(Relaxed);
         (p > 0).then_some(p as i16 - 81)
-    }
-    pub fn take_peak_db(&self) -> Option<i16> {
-        let p = self.meter.swap(0, Relaxed);
-        (p > 0).then_some(p as i16 - 101)
     }
 }
 pub struct Level(AtomicU8);
@@ -149,15 +143,12 @@ pub struct Gate {
 }
 impl Gate {
     pub fn apply(&mut self, frame: &mut crate::Frame, levels: &Volumes) {
-        let power = frame.iter().map(|s| s * s).sum::<f32>() / frame.len() as f32;
-        let db = 10.0 * power.max(1e-12).log10();
-        levels
-            .meter
-            .fetch_max((db.round() + 101.).clamp(0., 101.) as u8, Relaxed);
         let Some(threshold) = levels.threshold_db() else {
             *self = Self::default();
             return;
         };
+        let power = frame.iter().map(|s| s * s).sum::<f32>() / frame.len() as f32;
+        let db = 10.0 * power.max(1e-12).log10();
         // Hold through short gaps and use 4 dB hysteresis to prevent chatter.
         if db >= threshold as f32 - if self.open { 4. } else { 0. } {
             self.open = true;
@@ -186,7 +177,6 @@ mod tests {
         let mut quiet = [0.008; 480];
         gate.apply(&mut quiet, &levels);
         assert_eq!(quiet, [0.; 480]);
-        assert_eq!(levels.take_peak_db(), Some(-42));
         let mut loud = [0.02; 480];
         gate.apply(&mut loud, &levels);
         assert_eq!(loud[479], 0.02);

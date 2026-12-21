@@ -63,7 +63,7 @@ pub struct Call {
 }
 impl Call {
     pub fn start(
-        account: Option<Account>,
+        account: Option<(Account, bool)>,
         muted: bool,
         monitor: bool,
         volumes: Arc<Volumes>,
@@ -83,7 +83,7 @@ impl Call {
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
             let result = match account {
-                Some(a) => run(a, &f, &tx),
+                Some((a, resume)) => run(a, resume, &f, &tx),
                 None => stream(None, &f, &tx, &Names::new()).map_err(|e| match e {
                     Failure::Device(e) => {
                         format!("监听失败，请检查音频设备和权限（{:08X}）", e.code().0)
@@ -130,12 +130,16 @@ impl Drop for Call {
         self.stop()
     }
 }
-fn run(a: Account, f: &Flags, tx: &Sender<Notice>) -> Result<(), String> {
+fn run(a: Account, mut resume: bool, f: &Flags, tx: &Sender<Notice>) -> Result<(), String> {
     let mut retries = 0;
     while !f.stop.load(SeqCst) {
-        let result = match a.grant() {
+        // Only the first request of a manual join can displace another device.
+        let grant = a.grant(resume);
+        resume = true;
+        let result = match grant {
             Err(e)
                 if e == EXPIRED
+                    || e == voice_client::wire::TAKEN_OVER
                     || matches!(
                         e.as_str(),
                         "频道已满" | "服务器在线人数已满" | "服务器资源不足，暂时无法加入频道"

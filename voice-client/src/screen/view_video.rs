@@ -11,12 +11,22 @@ pub(super) struct Video {
     gpu: Option<gpu::Gpu>,
     pixels: Vec<u32>,
     ty: IMFMediaType,
+    subtype: GUID,
     profile: Profile,
     surface: usize,
 }
 
 impl Video {
+    #[cfg(test)]
     pub(super) unsafe fn new(surface: usize, profile: Profile, hardware: bool) -> Result<Self> {
+        Self::with_subtype(surface, profile, hardware, MFVideoFormat_H264)
+    }
+    pub(super) unsafe fn with_subtype(
+        surface: usize,
+        profile: Profile,
+        hardware: bool,
+        subtype: GUID,
+    ) -> Result<Self> {
         let gpu = if hardware {
             gpu::Gpu::new(Some(HWND(surface as _)), None, profile).ok()
         } else {
@@ -27,7 +37,8 @@ impl Video {
             decoder: None,
             gpu,
             pixels: Vec::new(),
-            ty: codec::media(MFVideoFormat_H264, 6000, profile)?,
+            ty: codec::media(subtype, 6000, profile)?,
+            subtype,
             profile,
             surface,
         })
@@ -41,7 +52,7 @@ impl Video {
         let hardware = self.hardware();
         // Release every reference to the old swap chain before creating another.
         self.software();
-        *self = Self::new(self.surface, profile, hardware)?;
+        *self = Self::with_subtype(self.surface, profile, hardware, self.subtype)?;
         Ok(())
     }
 
@@ -87,17 +98,23 @@ impl Video {
             if !key {
                 return Ok(());
             }
-            if !config.is_empty() {
+            if !config.is_empty() && self.subtype != MFVideoFormat_HEVC {
                 self.ty.SetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, config)?;
             }
             self.decoder = Some(codec::decoder(self.gpu.as_ref().map(|g| &g.mgr), &self.ty)?);
         }
         let d = self.decoder.as_ref().unwrap();
-        let n = body.len();
+        let header = if key && self.subtype == MFVideoFormat_HEVC {
+            config
+        } else {
+            &[]
+        };
+        let n = header.len() + body.len();
         let buf = media_api::buffer(n as u32)?;
         let mut ptr = std::ptr::null_mut();
         buf.Lock(&mut ptr, None, None)?;
-        std::ptr::copy_nonoverlapping(body.as_ptr(), ptr, n);
+        std::ptr::copy_nonoverlapping(header.as_ptr(), ptr, header.len());
+        std::ptr::copy_nonoverlapping(body.as_ptr(), ptr.add(header.len()), body.len());
         buf.Unlock()?;
         buf.SetCurrentLength(n as u32)?;
         let sample = media_api::sample()?;

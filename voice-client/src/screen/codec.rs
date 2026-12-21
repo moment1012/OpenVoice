@@ -15,9 +15,12 @@ pub unsafe fn media(sub: GUID, kbps: u32, profile: Profile) -> Result<IMFMediaTy
     t.SetUINT64(&MF_MT_FRAME_RATE, ((profile.fps as u64) << 32) | 1)?;
     t.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1 << 32) | 1)?;
     t.SetUINT32(&MF_MT_INTERLACE_MODE, 2)?;
-    if sub == MFVideoFormat_H264 {
+    if sub == MFVideoFormat_H264 || sub == MFVideoFormat_HEVC {
         t.SetUINT32(&MF_MT_AVG_BITRATE, kbps * 1000)?;
-        t.SetUINT32(&MF_MT_MPEG2_PROFILE, 77)?;
+        t.SetUINT32(
+            &MF_MT_MPEG2_PROFILE,
+            if sub == MFVideoFormat_HEVC { 1 } else { 77 },
+        )?;
     }
     Ok(t)
 }
@@ -43,7 +46,12 @@ unsafe fn start(t: &IMFTransform) -> Result<()> {
     t.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)
 }
 impl Encoder {
-    pub unsafe fn new(mgr: &IMFDXGIDeviceManager, kbps: u32, profile: Profile) -> Result<Self> {
+    pub unsafe fn for_subtype(
+        mgr: &IMFDXGIDeviceManager,
+        kbps: u32,
+        profile: Profile,
+        subtype: GUID,
+    ) -> Result<Self> {
         let (mut ptr, mut n) = (std::ptr::null_mut(), 0);
         let ty = |sub| MFT_REGISTER_TYPE_INFO {
             guidMajorType: MFMediaType_Video,
@@ -53,12 +61,12 @@ impl Encoder {
             MFT_CATEGORY_VIDEO_ENCODER,
             MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
             &ty(MFVideoFormat_NV12),
-            &ty(MFVideoFormat_H264),
+            &ty(subtype),
             &mut ptr,
             &mut n,
         )?;
         if n == 0 {
-            return Err(Error::new(E_FAIL, "没有 H.264 硬件编码器"));
+            return Err(Error::new(E_FAIL, "没有兼容的硬件编码器"));
         }
         let mut list = std::slice::from_raw_parts_mut(ptr, n as usize)
             .iter_mut()
@@ -70,7 +78,7 @@ impl Encoder {
             list.sort_by_key(|a| a.GetGUID(&MFT_TRANSFORM_CLSID_Attribute).ok() != Some(preferred));
         }
         for activate in list {
-            match Self::open(&activate, mgr, kbps, profile) {
+            match Self::open(&activate, mgr, kbps, profile, subtype) {
                 Ok(enc) => {
                     *LAST.lock().unwrap() = activate.GetGUID(&MFT_TRANSFORM_CLSID_Attribute).ok();
                     return Ok(enc);
@@ -88,12 +96,13 @@ impl Encoder {
         mgr: &IMFDXGIDeviceManager,
         kbps: u32,
         profile: Profile,
+        subtype: GUID,
     ) -> Result<Self> {
         let t: IMFTransform = a.ActivateObject()?;
         t.GetAttributes()?
             .SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)?;
         setup(&t, mgr)?;
-        t.SetOutputType(0, &media(MFVideoFormat_H264, kbps, profile)?, 0)?;
+        t.SetOutputType(0, &media(subtype, kbps, profile)?, 0)?;
         t.SetInputType(0, &media(MFVideoFormat_NV12, kbps, profile)?, 0)?;
         let events = t.cast()?;
         start(&t)?;
@@ -132,7 +141,12 @@ pub unsafe fn decoder(
     mgr: Option<&IMFDXGIDeviceManager>,
     ty: &IMFMediaType,
 ) -> Result<IMFTransform> {
-    let t: IMFTransform = CoCreateInstance(&CLSID_MSH264DecoderMFT, None, CLSCTX_INPROC_SERVER)?;
+    let id = if ty.GetGUID(&MF_MT_SUBTYPE)? == MFVideoFormat_HEVC {
+        &CLSID_MSH265DecoderMFT
+    } else {
+        &CLSID_MSH264DecoderMFT
+    };
+    let t: IMFTransform = CoCreateInstance(id, None, CLSCTX_INPROC_SERVER)?;
     if let Some(mgr) = mgr {
         setup(&t, mgr)?;
     } else if let Ok(attributes) = t.GetAttributes() {

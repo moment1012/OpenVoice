@@ -239,7 +239,7 @@ impl Endpoint {
         {
             return Err("无效请求".into());
         }
-        let method = if matches!(path, "me" | "users" | "channels") {
+        let method = if data.is_empty() && matches!(path, "me" | "users" | "channels") {
             "GET"
         } else {
             "POST"
@@ -262,10 +262,15 @@ impl Endpoint {
             Some(401) => Err(EXPIRED.into()),
             Some(403) if path == "owner" => Err("仅服主可以管理服务器".into()),
             Some(403) => Err("邀请码无效、过期或已撤销".into()),
+            Some(409) if path == "me" => Err("展示 ID 已被使用".into()),
+            Some(422) if path == "me" => {
+                Err("展示 ID 限 1–16 个字母、汉字、数字、横线或下划线".into())
+            }
             Some(409) if path == "owner" => {
                 Err("当前操作不可用，请检查在线人数、频道占用或用户状态".into())
             }
             Some(422) if path == "owner" => Err("请检查名称、资源参数或频道设置".into()),
+            Some(423) if path == "voice" => Err(TAKEN_OVER.into()),
             Some(409) if path == "voice" => Err("频道已满".into()),
             Some(409) => Err("用户名已被使用".into()),
             Some(422) => Err("用户名或密码不符合要求".into()),
@@ -277,6 +282,7 @@ impl Endpoint {
         }
     }
 }
+pub const TAKEN_OVER: &str = "语音已转到另一台设备，仍保持登录";
 pub const EXPIRED: &str = "登录已过期，请重新登录";
 
 #[cfg(test)]

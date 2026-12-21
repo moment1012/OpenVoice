@@ -2,6 +2,8 @@
 use super::*;
 use serde_json::{json, Value};
 use windows_sys::Win32::System::{DataExchange::*, Memory::*};
+const DWLP_MSGRESULT: i32 = 0;
+const DM_SETDEFID: u32 = WM_USER + 1;
 #[repr(C, align(4))]
 struct Template {
     header: DLGTEMPLATE,
@@ -12,17 +14,23 @@ struct Form<'a> {
     labels: [&'a str; 4],
     values: [String; 4],
     font: usize,
+    button_font: usize,
 }
-unsafe fn edit(
+pub(super) unsafe fn edit(
     parent: HWND,
     font: usize,
+    button_font: usize,
     title: &str,
     labels: [&str; 4],
     values: [String; 4],
 ) -> Option<[String; 4]> {
     let t = Template {
         header: DLGTEMPLATE {
-            style: WS_CAPTION | WS_POPUP | WS_SYSMENU | (DS_MODALFRAME | DS_CENTER) as u32,
+            style: WS_CAPTION
+                | WS_POPUP
+                | WS_SYSMENU
+                | WS_CLIPCHILDREN
+                | (DS_MODALFRAME | DS_CENTER) as u32,
             dwExtendedStyle: 0,
             cdit: 0,
             x: 0,
@@ -37,6 +45,7 @@ unsafe fn edit(
         labels,
         values,
         font,
+        button_font,
     };
     let r = DialogBoxIndirectParamW(
         GetModuleHandleW(null()),
@@ -52,14 +61,16 @@ unsafe extern "system" fn dialog(win: HWND, msg: u32, w: WPARAM, l: LPARAM) -> i
         WM_INITDIALOG => {
             SetWindowLongPtrW(win, GWLP_USERDATA, l);
             let f = &*(l as *const Form);
+            paint::caption(win);
             set(win, f.title);
             let dpi = crate::compat::dpi(win);
             let px = |n: i32| n * dpi / 96;
+            let rows = if f.labels[1].is_empty() { 1 } else { 4 };
             let mut r = RECT {
                 left: 0,
                 top: 0,
-                right: px(392),
-                bottom: px(248),
+                right: px(460),
+                bottom: px(84 + rows * 40),
             };
             AdjustWindowRectEx(
                 &mut r,
@@ -78,7 +89,7 @@ unsafe extern "system" fn dialog(win: HWND, msg: u32, w: WPARAM, l: LPARAM) -> i
                 height,
                 SWP_NOZORDER,
             );
-            let add = |id: i32, class: &str, s: &str, x, y, width, style| {
+            let add = |id: i32, class: &str, s: &str, x, y, width, height, style, font| {
                 let c = CreateWindowExW(
                     0,
                     wide(class).as_ptr(),
@@ -87,47 +98,115 @@ unsafe extern "system" fn dialog(win: HWND, msg: u32, w: WPARAM, l: LPARAM) -> i
                     px(x),
                     px(y),
                     px(width),
-                    px(30),
+                    px(height),
                     win,
                     id as _,
                     GetModuleHandleW(null()),
                     null(),
                 );
-                SendMessageW(c, WM_SETFONT, f.font, 1);
+                SendMessageW(c, WM_SETFONT, font, 1);
+                c
             };
-            for i in 0..4 {
-                let y = 20 + i as i32 * 43;
-                add(0, "STATIC", f.labels[i], 18, y + 4, 194, 0);
-                add(
+            for i in 0..rows as usize {
+                let y = 18 + i as i32 * 40;
+                add(0, "STATIC", f.labels[i], 20, y, 212, 32, 0x4280, f.font);
+                let field = add(
                     100 + i as i32,
                     "EDIT",
                     &f.values[i],
-                    212,
-                    y,
-                    162,
-                    WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32,
+                    246,
+                    y + 5,
+                    188,
+                    22,
+                    WS_TABSTOP | ES_AUTOHSCROLL as u32,
+                    f.font,
                 );
+                SendMessageW(field, EM_SETMARGINS, 3, (px(4) * 65537) as isize);
             }
+            add(
+                IDCANCEL,
+                "BUTTON",
+                "取消",
+                20,
+                36 + rows * 40,
+                112,
+                36,
+                WS_TABSTOP | BS_OWNERDRAW as u32,
+                f.button_font,
+            );
             add(
                 IDOK,
                 "BUTTON",
                 "保存",
-                170,
-                200,
-                98,
-                WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
+                142,
+                36 + rows * 40,
+                298,
+                36,
+                WS_TABSTOP | BS_OWNERDRAW as u32,
+                f.button_font,
             );
-            add(IDCANCEL, "BUTTON", "取消", 276, 200, 98, WS_TABSTOP);
+            SendMessageW(win, DM_SETDEFID, IDOK as usize, 0);
             1
         }
-        WM_COMMAND if matches!((w & 65535) as i32, IDOK | IDCANCEL) => {
+        WM_ERASEBKGND => {
+            paint::edit_background(win, w as HDC);
+            SetWindowLongPtrW(win, DWLP_MSGRESULT, 1);
+            1
+        }
+        WM_DRAWITEM if l != 0 => {
+            paint::button(&*(l as *const DRAWITEMSTRUCT));
+            1
+        }
+        WM_CTLCOLORDLG => {
+            let dc = w as HDC;
+            SetBkColor(dc, BG);
+            SetDCBrushColor(dc, BG);
+            GetStockObject(DC_BRUSH) as _
+        }
+        WM_CTLCOLORSTATIC => {
+            let dc = w as HDC;
+            SetTextColor(dc, SUB);
+            SetBkColor(dc, BG);
+            SetDCBrushColor(dc, BG);
+            GetStockObject(DC_BRUSH) as _
+        }
+        WM_CTLCOLOREDIT => {
+            let dc = w as HDC;
+            SetTextColor(dc, TEXT);
+            SetBkColor(dc, WELL);
+            SetDCBrushColor(dc, WELL);
+            GetStockObject(DC_BRUSH) as _
+        }
+        WM_COMMAND
+            if matches!((w & 65535) as i32, 100..=103)
+                && matches!((w >> 16) as u32, EN_SETFOCUS | EN_KILLFOCUS) =>
+        {
+            InvalidateRect(win, null(), 1);
+            1
+        }
+        WM_COMMAND if (w >> 16) == 0 && matches!((w & 65535) as i32, IDOK | IDCANCEL) => {
             let id = (w & 65535) as i32;
             if id == IDOK {
                 let f = &mut *(GetWindowLongPtrW(win, GWLP_USERDATA) as *mut Form);
                 f.values = std::array::from_fn(|i| {
                     text(GetDlgItem(win, 100 + i as i32)).trim().to_owned()
                 });
-                if !(1..=24).contains(&f.values[0].chars().count())
+                if f.labels[1].is_empty() {
+                    let name = &f.values[0];
+                    if !(1..=16).contains(&name.chars().count())
+                        || !name
+                            .chars()
+                            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-'))
+                    {
+                        MessageBoxW(
+                            win,
+                            wide("展示 ID 限 1–16 个汉字、字母、数字、横线或下划线。").as_ptr(),
+                            wide(f.title).as_ptr(),
+                            MB_OK,
+                        );
+                        return 1;
+                    }
+                } else if !(1..=24).contains(&f.values[0].chars().count())
                     || f.values[1..].iter().any(|s| s.parse::<u64>().is_err())
                 {
                     MessageBoxW(
@@ -149,7 +228,7 @@ unsafe extern "system" fn dialog(win: HWND, msg: u32, w: WPARAM, l: LPARAM) -> i
         _ => 0,
     }
 }
-// Clipboard access is scoped to explicit paste/copy actions.
+// Only copy invitations after an explicit owner action.
 const UNICODE: u32 = 13;
 struct Clipboard;
 impl Drop for Clipboard {
@@ -268,7 +347,6 @@ impl Ui {
             use voice_client::dedicated::{export, filename};
             let Some(dir) = folder(self.win) else { return };
             self.job(move || {
-                let source = std::env::current_exe().map_err(|_| "找不到客户端文件")?;
                 let sample =
                     filename(&a.endpoint, &"00".repeat(32)).ok_or("地址过长，请改用普通邀请码")?;
                 if dir.join(sample).as_os_str().len() > 250 {
@@ -278,7 +356,10 @@ impl Ui {
                 let id = reply["id"].as_str().ok_or("缺少邀请编号")?;
                 let name = filename(&a.endpoint, reply["token"].as_str().unwrap_or(""))
                     .ok_or("专属邀请无效")?;
-                if export(&source, &dir, &name).is_err() {
+                if crate::image::Image::open()
+                    .and_then(|source| export(&source.path, &dir, &name))
+                    .is_err()
+                {
                     let revoked = a
                         .request(
                             "owner",
@@ -377,6 +458,7 @@ impl Ui {
             ) == IDYES
         };
         let font = SendMessageW(self.controls[3], WM_GETFONT, 0, 0) as usize;
+        let button_font = SendMessageW(self.controls[GEAR], WM_GETFONT, 0, 0) as usize;
         let initial = v["name"] == "";
         let i = if initial {
             0
@@ -399,6 +481,7 @@ impl Ui {
                 let [name, b, m, n] = edit(
                     self.win,
                     font,
+                    button_font,
                     if initial {
                         "初始化你的服务器"
                     } else {
@@ -488,7 +571,7 @@ impl Ui {
                 let index = choose(labels)?;
                 let default = json!({"name":"","capacity":32,"height":1080,"fps":60});
                 let c = channels.get(index).unwrap_or(&default);
-                if c["online"].as_u64().unwrap_or(0) > 0 {
+                if index != 0 && c["online"].as_u64().unwrap_or(0) > 0 {
                     self.label(8, "请在频道无人时编辑");
                     return None;
                 }
@@ -502,6 +585,7 @@ impl Ui {
                 let [name, n, h, f] = edit(
                     self.win,
                     font,
+                    button_font,
                     "频道设置",
                     [
                         "频道名称",

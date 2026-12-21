@@ -38,7 +38,7 @@ unsafe fn toggle(win: HWND) {
             0,
             SWP_FRAMECHANGED | SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER,
         );
-        for id in 2..=4 {
+        for id in 2..=5 {
             ShowWindow(GetDlgItem(win, id), SW_SHOW);
         }
     } else {
@@ -61,7 +61,7 @@ unsafe fn toggle(win: HWND) {
         SAVED.set(Some(old));
         SetTimer(win, 5, 2000, None);
         SetFocus(win);
-        for id in 2..=4 {
+        for id in 2..=5 {
             ShowWindow(GetDlgItem(win, id), SW_HIDE);
         }
         SetWindowLongW(
@@ -140,7 +140,8 @@ unsafe fn layout(win: HWND) {
     if !fullscreen() {
         r.bottom = (r.bottom - BAR).max(1);
         MoveWindow(GetDlgItem(win, 2), 10, r.bottom + 10, 120, 24, 1);
-        MoveWindow(GetDlgItem(win, 3), 132, r.bottom + 6, r.right - 218, 28, 1);
+        MoveWindow(GetDlgItem(win, 3), 132, r.bottom + 6, r.right - 314, 28, 1);
+        MoveWindow(GetDlgItem(win, 5), r.right - 174, r.bottom + 5, 88, 30, 1);
         MoveWindow(GetDlgItem(win, 4), r.right - 80, r.bottom + 5, 72, 30, 1);
     }
     let (x, y, w, h) = super::fit::fit(r.right, r.bottom);
@@ -168,6 +169,49 @@ unsafe extern "system" fn video(win: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
     }
     DefWindowProcW(win, msg, w, l)
 }
+type Cap = std::sync::Arc<std::sync::atomic::AtomicU8>;
+thread_local! { static LIMIT: Cap = Cap::default(); }
+
+unsafe fn select_rate(win: HWND) {
+    let menu = CreatePopupMenu();
+    if menu.is_null() {
+        return;
+    }
+    let current = LIMIT.with(|v| v.load(std::sync::atomic::Ordering::Relaxed));
+    let caps = voice_server::screen::CAPS;
+    let labels = ["原画", "20 Mbps", "12 Mbps", "8 Mbps", "4 Mbps"];
+    for (i, c) in caps.iter().enumerate() {
+        let title: Vec<u16> = labels[i].encode_utf16().chain([0]).collect();
+        AppendMenuW(
+            menu,
+            if *c == current { MF_CHECKED } else { 0 },
+            i + 1,
+            title.as_ptr(),
+        );
+    }
+    let mut pt = POINT::default();
+    GetCursorPos(&mut pt);
+    let cmd = TrackPopupMenu(
+        menu,
+        TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+        pt.x,
+        pt.y,
+        0,
+        win,
+        null(),
+    );
+    DestroyMenu(menu);
+    if cmd > 0 && cmd <= caps.len() as i32 {
+        let i = cmd as usize - 1;
+        LIMIT.with(|v| v.store(caps[i], std::sync::atomic::Ordering::Release));
+        let title: Vec<u16> = format!("{} ▾", labels[i])
+            .encode_utf16()
+            .chain([0])
+            .collect();
+        SetWindowTextW(GetDlgItem(win, 5), title.as_ptr());
+    }
+}
+
 unsafe extern "system" fn frame(win: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match msg {
         WM_MOUSEMOVE if fullscreen() => {
@@ -193,6 +237,14 @@ unsafe extern "system" fn frame(win: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         WM_SETCURSOR if fullscreen() && HIDDEN.get() => {
             SetCursor(null_mut());
             1
+        }
+        WM_COMMAND if w == 5 => {
+            select_rate(win);
+            0
+        }
+        WM_CONTEXTMENU if fullscreen() => {
+            select_rate(win);
+            0
         }
         WM_COMMAND if w == 4 => {
             toggle(win);
@@ -245,7 +297,7 @@ unsafe extern "system" fn frame(win: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         }
         WM_GETMINMAXINFO => {
             let limits = &mut *(l as *mut MINMAXINFO);
-            limits.ptMinTrackSize = POINT { x: 336, y: 228 };
+            limits.ptMinTrackSize = POINT { x: 412, y: 228 };
             0
         }
         WM_DPICHANGED => {
@@ -334,6 +386,7 @@ unsafe fn create() -> windows_core::Result<(HWND, HWND)> {
         (2, w!("STATIC"), w!(""), 0),
         (3, w!("msctls_trackbar32"), w!("共享音量"), TBS_NOTICKS),
         (4, w!("BUTTON"), w!("全屏"), 0),
+        (5, w!("BUTTON"), w!("原画 ▾"), 0),
     ] {
         let ctl = CreateWindowExW(
             0,
@@ -409,6 +462,7 @@ unsafe fn create() -> windows_core::Result<(HWND, HWND)> {
     Ok((parent, view))
 }
 pub struct Viewer {
+    cap: Cap,
     frame: usize,
     pub surface: usize,
 }
@@ -427,6 +481,7 @@ impl Viewer {
                 };
                 if tx
                     .send(Ok(Self {
+                        cap: LIMIT.with(Clone::clone),
                         frame: parent as usize,
                         surface: view as usize,
                     }))
@@ -460,6 +515,9 @@ impl Viewer {
                 missed as isize,
             );
         }
+    }
+    pub fn cap(&self) -> u8 {
+        self.cap.load(std::sync::atomic::Ordering::Acquire)
     }
     pub fn visible(&self) -> bool {
         unsafe { IsWindowVisible(self.frame as HWND) != 0 }

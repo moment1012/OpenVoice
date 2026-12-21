@@ -17,6 +17,8 @@ pub struct Channel {
 }
 #[derive(Clone)]
 pub struct Directory {
+    pub renamed: Arc<RwLock<BTreeMap<u32, String>>>,
+    pub chat: Arc<crate::chat::Store>,
     pub policy: Arc<crate::resources::Policy>,
     pub config: Arc<RwLock<Vec<Channel>>>,
     live: Arc<Mutex<BTreeMap<u32, (usize, Session)>>>,
@@ -36,6 +38,8 @@ impl Directory {
         };
         Self::validate(&config)?;
         Ok(Self {
+            renamed: Default::default(),
+            chat: crate::chat::Store::open(path, required),
             policy: crate::resources::Policy::open(path, required)?,
             config: Arc::new(RwLock::new(config)),
             live: Default::default(),
@@ -64,7 +68,7 @@ impl Directory {
             return Ok(false);
         }
         if value.is_null() {
-            if next.len() != index + 1 {
+            if index == 0 || next.len() != index + 1 {
                 return Ok(false);
             }
             next.pop();
@@ -83,6 +87,9 @@ impl Directory {
         }
         let tmp = path.join("channels.tmp");
         std::fs::write(&tmp, serde_json::to_vec_pretty(&next)?)?;
+        if index == lock.len() {
+            self.chat.retire(index)?;
+        }
         std::fs::rename(tmp, path.join("channels.json"))?;
         *lock = next;
         Ok(true)

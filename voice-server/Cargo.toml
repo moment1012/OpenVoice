@@ -1,6 +1,6 @@
 [package]
 name = "voice-server"
-version = "0.4.1"
+version = "0.4.20"
 edition = "2021"
 license = "Apache-2.0"
 publish = false
@@ -23,3 +23,6 @@ ed25519-dalek = {version="2.2",features=["pkcs8"]}
 httparse="1"
 toml = { version = "0.9", default-features=false, features=["parse","serde","std"] }
 base64ct = {version="1",features=["alloc"]}
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

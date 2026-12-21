@@ -50,6 +50,10 @@ pub fn setup(args: &[String]) -> Result<String> {
 }
 // UTC civil month, including leap years.
 fn month(seconds: u64) -> (u64, u64) {
+    let (m, s, _) = calendar(seconds);
+    (m, s)
+}
+pub fn calendar(seconds: u64) -> (u64, u64, u64) {
     let mut days = seconds / 86400;
     for year in 1970.. {
         let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
@@ -79,6 +83,7 @@ fn month(seconds: u64) -> (u64, u64) {
                 return (
                     year * 100 + i as u64 + 1,
                     (n - days) * 86400 - seconds % 86400,
+                    year * 10000 + (i as u64 + 1) * 100 + days + 1,
                 );
             }
             days -= n;
@@ -395,7 +400,8 @@ pub struct Target {
 }
 impl Target {
     pub fn choose(&mut self, want: [u8; 2], available: u64, now: Instant) -> (u16, [u8; 2]) {
-        let rate = (available.saturating_sub(240) * 75 / 100).clamp(400, 12000) as u16;
+        let rate = (available.saturating_sub(240) * 75 / 100)
+            .clamp(400, u64::from(voice_server::screen::MAX_VIDEO_KBPS)) as u16;
         let mut q = want;
         if rate < 4200 {
             q[1] = 30
@@ -479,7 +485,8 @@ mod tests {
         let mut t = Target::default();
         let now = Instant::now();
         let want = [108, 60];
-        assert_eq!(t.choose(want, 18000, now), (12000, want));
+        assert_eq!(t.choose(want, 80000, now), (20000, want));
+        assert_eq!(t.choose(want, 18000, now), (13320, want));
         assert_eq!(t.choose(want, 5000, now).1, [108, 30]);
         assert_eq!(t.choose(want, 2500, now).1, [72, 30]);
         assert_eq!(t.choose(want, 18000, now).1, [72, 30]);

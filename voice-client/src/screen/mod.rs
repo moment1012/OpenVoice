@@ -24,6 +24,7 @@ impl Profile {
     }
 }
 mod fit;
+mod hevc;
 mod net;
 mod view_video;
 mod window;
@@ -35,11 +36,6 @@ mod remote;
 pub use remote::Remote;
 const ALLOW_WATCH: bool = true;
 fn worker_mark(_event: &'static str) {}
-fn worker_command() -> std::io::Result<std::process::Command> {
-    let mut c = std::process::Command::new(std::env::current_exe()?);
-    c.arg("--screen-worker");
-    Ok(c)
-}
 use std::{mem::ManuallyDrop as MD, time::Duration};
 use windows::{
     Graphics::{
@@ -123,25 +119,27 @@ impl Drop for Picker {
     }
 }
 // A separate read-only connection works even when no one is watching.
-pub fn presence(account: Account) -> Receiver<u32> {
-    let (tx, rx) = mpsc::channel();
+pub fn presence(account: Account) -> Receiver<Option<voice_server::chat_wire::Feed>> {
+    let (tx, rx) = mpsc::sync_channel(2);
     thread::spawn(move || loop {
         if let Ok(ws) = account.screen() {
-            if ws.send(b"LIVE").is_ok() {
+            if ws.send(b"FEED5").is_ok() {
                 #[cfg(feature = "memory-diag")]
                 let _active = crate::memory::Active::new(&crate::memory::LIVE);
                 #[cfg(feature = "memory-diag")]
                 crate::memory::mark("presence_connected");
 
                 while let Ok(data) = ws.receive() {
-                    let Ok(bytes) = data.try_into() else { break };
-                    if tx.send(u32::from_le_bytes(bytes)).is_err() {
+                    let Ok(feed) = serde_json::from_slice(&data) else {
+                        break;
+                    };
+                    if tx.send(Some(feed)).is_err() {
                         return;
                     }
                 }
             }
         }
-        if tx.send(0).is_err() {
+        if tx.send(None).is_err() {
             return;
         }
         thread::sleep(Duration::from_secs(4));
@@ -181,6 +179,7 @@ impl Drop for Source {
 }
 #[derive(Default)]
 struct Session {
+    hevc_failed: AtomicBool,
     paused: AtomicBool,
     stop: AtomicBool,
     peers: Mutex<Vec<u32>>,
@@ -189,6 +188,8 @@ struct Session {
 }
 #[derive(Default)]
 struct State {
+    cap: u8,
+    failed: std::sync::atomic::AtomicU8,
     session: Arc<Session>,
     network: AtomicBool,
     stop: AtomicBool,
@@ -300,6 +301,8 @@ fn run(
             thread::sleep(Duration::from_millis(100));
         }
         let state = Arc::new(State {
+            cap: viewer.as_ref().map_or(0, window::Viewer::cap),
+            failed: 0.into(),
             session: session.clone(),
             ..Default::default()
         });
@@ -309,6 +312,14 @@ fn run(
             state.stop.swap(true, Ordering::AcqRel) || session.paused.load(Ordering::Acquire);
         if session.stop.load(Ordering::Acquire) || viewer.as_ref().is_some_and(|v| !v.visible()) {
             return Ok(());
+        }
+        if viewer.as_ref().is_some_and(|v| v.cap() != state.cap) {
+            retries = 0;
+            let _ = info.send("正在切换观看码率".into());
+            continue;
+        }
+        if !publish && state.failed.load(Ordering::Acquire) != 0 {
+            return Err("共享端编码资源不足，请重新观看或选择其他档位".into());
         }
         if start.elapsed() > Duration::from_secs(30) {
             retries = 0;
@@ -341,6 +352,57 @@ fn run(
         }
     }
 }
+fn supports_hevc(publish: bool, profile: Option<Profile>) -> bool {
+    unsafe {
+        if media_api::startup().is_err() {
+            return false;
+        }
+        let result = if publish {
+            profile.is_some_and(|profile| {
+                gpu::Gpu::new(None, None, profile)
+                    .and_then(|gpu| {
+                        codec::Encoder::for_subtype(&gpu.mgr, 6000, profile, MFVideoFormat_HEVC)
+                    })
+                    .is_ok()
+            })
+        } else {
+            CoCreateInstance::<_, IMFTransform>(&CLSID_MSH265DecoderMFT, None, CLSCTX_INPROC_SERVER)
+                .is_ok()
+        };
+        let _ = media_api::shutdown();
+        result
+    }
+}
+
+fn screen_role(
+    account: &Account,
+    publish: bool,
+    state: &State,
+    extended: bool,
+) -> Outcome<(ScreenSocket, Vec<u8>)> {
+    let ws = account.screen()?;
+    let version = if extended { b'6' } else { b'5' };
+    if publish {
+        ws.send(&[
+            b'P',
+            b'U',
+            b'B',
+            version,
+            account.quality[0],
+            account.quality[1],
+        ])?;
+    } else {
+        let mut role = vec![b'S', b'U', b'B', version];
+        role.extend(state.session.host.to_le_bytes());
+        if state.cap != 0 {
+            role.push(state.cap);
+        }
+        ws.send(&role)?;
+    }
+    let reply = ws.receive()?;
+    Ok((ws, reply))
+}
+
 fn connect(
     account: &Account,
     publish: bool,
@@ -349,27 +411,48 @@ fn connect(
     viewer: &mut Option<window::Viewer>,
 ) -> Outcome<()> {
     state.network.store(true, Ordering::Release);
-    let ws = account.screen()?;
-    if publish {
-        ws.send(&[b'P', b'U', b'B', account.quality[0], account.quality[1]])?
+    let capable = (!publish || !state.session.hevc_failed.load(Ordering::Acquire))
+        && supports_hevc(publish, Profile::parse(&account.quality).ok());
+    let (ws, reply, extended) = if capable {
+        match screen_role(account, publish, &state, true) {
+            Ok((ws, reply)) if !publish || reply != b"CODEC" => (ws, reply, true),
+            _ => {
+                let (ws, reply) = screen_role(account, publish, &state, false)?;
+                (ws, reply, false)
+            }
+        }
     } else {
-        let mut role = b"SUB4".to_vec();
-        role.extend(state.session.host.to_le_bytes());
-        ws.send(&role)?;
-    }
-    let reply = ws.receive()?;
+        let (ws, reply) = screen_role(account, publish, &state, false)?;
+        (ws, reply, false)
+    };
     state.network.store(false, Ordering::Release);
     match reply.as_slice() {
+        b"CODEC" => return Err("此直播需要 H.265 解码支持".into()),
+        b"OLD" => return Err("共享端暂不支持限码率，请重新观看原画".into()),
         b"LIMIT" => return Err("服务器资源不足，暂时无法共享或观看".into()),
         b"BUSY" => return Err("频道已有共享，请点击观看".into()),
         b"NONE" => return Err("暂无共享或尚未同步频道成员".into()),
         _ => (),
     }
-    let profile = Profile::parse(reply.get(54..).ok_or("共享参数缺失")?)?;
+    let subtype = match (publish, extended, reply.len(), reply.get(56).copied()) {
+        (true, true, 56, _) | (false, true, 57, Some(2)) => MFVideoFormat_HEVC,
+        (_, false, 56, _) | (false, true, 57, Some(1)) => MFVideoFormat_H264,
+        _ => return Err("共享编码协商失败".into()),
+    };
+    let profile = Profile::parse(&reply[54..56])?;
     let link = voice_server::screen::Link::client(&reply[..54])
         .filter(|l| l.id == account.id)
         .ok_or("共享握手失败")?;
     state.network.store(true, Ordering::Release);
+    // The first UDP hello makes the publisher visible. Confirm layer support
+    // first so even an immediate SUB5 cannot see an uninitialized ceiling.
+    if publish {
+        ws.send(b"tL\0")?;
+        let ack = ws.receive()?;
+        if !matches!(ack.len(), 8 | 9) || ack[0] != b'K' {
+            return Err("共享码率协商失败".into());
+        }
+    }
     let media = Arc::new(net::Media::open(&account.endpoint.host, link)?);
     state.network.store(false, Ordering::Release);
     if state.session.stop.load(Ordering::Acquire) || state.session.paused.load(Ordering::Acquire) {
@@ -381,20 +464,32 @@ fn connect(
     let rx = net::workers(ws, media.clone(), state.clone(), publish);
     let result = unsafe {
         media_api::startup().map_err(|e| e.to_string())?;
-        let _ = windows::Win32::Media::timeBeginPeriod(1);
+        let period = windows::Win32::Media::timeBeginPeriod(1);
         let result = if publish {
             broadcast(
-                &net::Sender::start(media, state.clone()),
+                &mut net::Sender::start(media, state.clone()),
                 &state,
                 &rx,
                 info,
                 profile,
                 account.system_sound,
+                account.upload_mbps,
+                subtype,
             )
         } else {
-            watch(&state, &rx, info, viewer.as_ref().unwrap(), profile)
+            watch(
+                &state,
+                &rx,
+                info,
+                viewer.as_ref().unwrap(),
+                profile,
+                subtype,
+            )
         };
-        let _ = windows::Win32::Media::timeEndPeriod(1);
+        // Release only a period that was granted (TIMERR_NOERROR is 0).
+        if period == 0 {
+            let _ = windows::Win32::Media::timeEndPeriod(1);
+        }
         let _ = media_api::shutdown();
         result
     };
@@ -406,20 +501,27 @@ fn connect(
 fn fail(s: &str) -> Error {
     Error::new(E_FAIL, s)
 }
-fn media(ws: &net::Sender, kind: u8, pts: i64, data: &[u8]) -> Result<()> {
+fn media(
+    ws: &mut impl FnMut(Vec<u8>) -> Result<()>,
+    kind: u8,
+    pts: i64,
+    data: &[u8],
+) -> Result<()> {
     let mut b = Vec::with_capacity(9 + data.len());
     b.push(kind);
     b.extend(pts.to_le_bytes());
     b.extend(data);
-    ws.send(b)
+    ws(b)
 }
 unsafe fn broadcast(
-    ws: &net::Sender,
+    ws: &mut net::Sender,
     state: &State,
     rx: &Receiver<Vec<u8>>,
     info: mpsc::Sender<String>,
     mut profile: Profile,
     system_sound: bool,
+    upload_mbps: u8,
+    subtype: GUID,
 ) -> Result<()> {
     let mut source = state.session.source.lock().unwrap().clone().unwrap();
     let mut compressed = false;
@@ -427,6 +529,8 @@ unsafe fn broadcast(
     let start = std::time::Instant::now();
     let mut kbps = if profile.height == 720 { 3000 } else { 6000 };
     let mut count = 0;
+    let mut mask = 0u8;
+    let mut announced = false;
     let mut pipeline = None;
     let origin = now();
     while !state.stop.load(Ordering::Acquire)
@@ -443,56 +547,80 @@ unsafe fn broadcast(
             return Err(fail("所选窗口已关闭"));
         }
         match rx.try_recv() {
-            Ok(b) if b.len() == 8 && b[0] == b'K' => {
+            Ok(b) if matches!(b.len(), 8 | 9) && b[0] == b'K' => {
                 compressed = b[3] != 0;
                 let n = b[1];
-                let limit = u32::from(u16::from_le_bytes([b[4], b[5]])).clamp(400, 12000);
-                let selected = Profile::parse(&b[6..]).map_err(|e| fail(&e))?;
-                let mut changed = count != n || selected != profile;
+                let mode = if b.len() == 9 {
+                    "分档共享"
+                } else {
+                    "仅原画"
+                };
+                let limit = u32::from(u16::from_le_bytes([b[4], b[5]]))
+                    .clamp(400, voice_server::screen::MAX_VIDEO_KBPS);
+                let selected = Profile::parse(&b[6..8]).map_err(|e| fail(&e))?;
+                let requested = if n == 0 {
+                    0
+                } else {
+                    b.get(8).copied().unwrap_or(1) & 31
+                };
+                let changed = count != n || selected != profile || mask != requested;
+                mask = requested;
+                ws.retain(mask);
+                if (n != 0) != (mask != 0) {
+                    return Err(fail("共享档位无效"));
+                }
                 if selected != profile {
                     pipeline = None;
                     profile = selected;
                     control = Default::default();
                 }
                 if n == 0 {
+                    if count != 0 || !announced {
+                        announced = true;
+                        let _ = info.send(format!("{mode} · 等待观看"));
+                    }
                     pipeline = None;
+                    state.failed.store(0, Ordering::Release);
+                    control = Default::default();
                     kbps = if profile.height == 720 { 3000 } else { 6000 };
-                    control = crate::rate::Control::default();
-                    let _ = info.send("共享已开启 · 等待观看".into());
                 } else {
+                    let previous = kbps;
+                    kbps = if b.len() == 9 {
+                        limit
+                    } else {
+                        control
+                            .observe(start.elapsed().as_millis() as u64, b[2], kbps)
+                            .unwrap_or(kbps)
+                            .min(limit)
+                    };
+                    let changed = changed || previous != kbps || pipeline.is_none();
                     if pipeline.is_none() {
-                        kbps = kbps.min(limit);
-                        pipeline = Some(Capture::new(
-                            &source.item,
-                            kbps,
-                            origin,
-                            profile,
-                            system_sound,
-                        )?);
+                        let mut capture =
+                            Capture::new(&source.item, origin, profile, system_sound)?;
+                        capture.subtype = subtype;
+                        pipeline = Some(capture);
                     }
                     let cap = pipeline.as_mut().unwrap();
-                    if n > count {
-                        cap.key = 0;
+                    let failed = cap.configure(mask, kbps, upload_mbps, n > count);
+                    if failed != 0 && subtype == MFVideoFormat_HEVC {
+                        state.session.hevc_failed.store(true, Ordering::Release);
+                        state.network.store(true, Ordering::Release);
+                        return Err(fail("H.265 编码器启动失败，正在切换 H.264"));
                     }
-                    let target = control
-                        .observe(start.elapsed().as_millis() as u64, b[2], kbps)
-                        .unwrap_or(kbps)
-                        .min(limit);
-                    if target != kbps {
-                        if cap.change_rate(target).is_ok() {
-                            kbps = target;
-                            changed = true;
-                        } else {
-                            let _ = info.send(format!("驱动不支持动态调整 · {} kbps", kbps));
-                        }
-                    }
-                    if changed {
-                        let _ = info.send(format!(
-                            "共享中 · {n} 人 · {}p{} · {:.1} Mbps",
-                            profile.height,
-                            profile.fps,
-                            kbps as f32 / 1000.
-                        ));
+                    state.failed.store(failed, Ordering::Release);
+                    let active = mask & !failed;
+                    ws.retain(active);
+                    let rates = cap
+                        .tracks
+                        .iter()
+                        .flatten()
+                        .map(|t| format!("{:.1}", t.rate as f32 / 1000.))
+                        .collect::<Vec<_>>()
+                        .join("/");
+                    if failed != 0 {
+                        let _ = info.send("编码资源不足 · 已保留可用档位".into());
+                    } else if changed {
+                        let _ = info.send(format!("{mode} · {n} 人 · {rates} Mbps"));
                     }
                 }
                 count = n;
@@ -501,23 +629,34 @@ unsafe fn broadcast(
             _ => return Err(fail("转发服务断开")),
         }
         if let Some(cap) = pipeline.as_mut() {
-            cap.step(ws, compressed)?
+            if let Err(error) = cap.step(&mut |tier, packet| ws.send(tier, packet), compressed) {
+                if subtype == MFVideoFormat_HEVC {
+                    state.session.hevc_failed.store(true, Ordering::Release);
+                    state.network.store(true, Ordering::Release);
+                }
+                return Err(error);
+            }
         } else {
             thread::sleep(Duration::from_millis(25))
         }
     }
     Ok(())
 }
-struct Capture {
-    g: gpu::Gpu,
+struct Track {
     enc: codec::Encoder,
+    rate: u32,
+    key: i64,
+    cfg: Vec<u8>,
+}
+struct Capture {
+    subtype: GUID,
+    g: gpu::Gpu,
+    tracks: [Option<Track>; 5],
     audio: Option<sound::Audio>,
     compress: crate::share_audio::Encoder,
     frames: Receiver<()>,
     start: i64,
     next: i64,
-    key: i64,
-    cfg: Vec<u8>,
 }
 impl Drop for Capture {
     fn drop(&mut self) {
@@ -540,27 +679,55 @@ impl Capture {
 
         Ok(cfg)
     }
-    unsafe fn change_rate(&mut self, kbps: u32) -> Result<()> {
-        if self.enc.bitrate(kbps).is_err() {
-            // Some hardware MFTs only accept MF_MT_AVG_BITRATE on initialization.
-            // Keep the current encoder if the driver refuses a second session.
-            let next = codec::Encoder::new(&self.g.mgr, kbps, self.g.profile)?;
-            self.cfg = Self::configuration(&next)?;
-            self.enc = next;
-            self.key = 0;
+    // One WGC session, one NV12 conversion, one system-audio capture.
+    // Keep ongoing encoders alive when a different viewer changes tiers.
+    unsafe fn configure(&mut self, mask: u8, source: u32, upload_mbps: u8, key: bool) -> u8 {
+        for (i, track) in self.tracks.iter_mut().enumerate() {
+            if mask & (1 << i) == 0 {
+                *track = None;
+            }
         }
-        Ok(())
+        let rates = crate::upload::targets(mask, source, upload_mbps);
+        let mut failed = 0;
+        for (i, slot) in self.tracks.iter_mut().enumerate() {
+            if mask & (1 << i) == 0 {
+                continue;
+            }
+            let rate = rates[i];
+            if let Some(track) = slot {
+                if key {
+                    track.key = 0;
+                }
+                if track.rate == rate || track.enc.bitrate(rate).is_ok() {
+                    track.rate = rate;
+                    continue;
+                }
+            }
+            *slot = None;
+            let new = codec::Encoder::for_subtype(&self.g.mgr, rate, self.g.profile, self.subtype)
+                .and_then(|enc| {
+                    let cfg = Self::configuration(&enc)?;
+                    Ok(Track {
+                        enc,
+                        rate,
+                        key: 0,
+                        cfg,
+                    })
+                });
+            match new {
+                Ok(track) => *slot = Some(track),
+                Err(_) => failed |= 1 << i,
+            }
+        }
+        failed
     }
     unsafe fn new(
         item: &GraphicsCaptureItem,
-        kbps: u32,
         start: i64,
         profile: Profile,
         system_sound: bool,
     ) -> Result<Self> {
         let g = gpu::Gpu::new(None, Some(item), profile)?;
-        let enc = codec::Encoder::new(&g.mgr, kbps, profile)?;
-        let cfg = Self::configuration(&enc)?;
         let audio = system_sound
             .then(|| sound::Audio::start(worker::voice_pid()))
             .transpose()
@@ -576,54 +743,86 @@ impl Capture {
         g.limit_capture();
         session.StartCapture()?;
         Ok(Self {
+            subtype: MFVideoFormat_H264,
             g,
-            enc,
+            tracks: Default::default(),
             audio,
             compress: Default::default(),
             frames,
             start,
             next: 0,
-            key: 0,
-            cfg,
         })
     }
-    unsafe fn step(&mut self, ws: &net::Sender, compressed: bool) -> Result<()> {
+    unsafe fn step(
+        &mut self,
+        ws: &mut impl FnMut(usize, Vec<u8>) -> Result<()>,
+        compressed: bool,
+    ) -> Result<()> {
         if let Some(audio) = &mut self.audio {
             audio.pump(self.start, |pts, b| {
-                if compressed && b.len().is_multiple_of(8) && b.len() <= 38400 {
-                    media(ws, b'C', pts, &self.compress.packet(b))
+                let encoded;
+                let (kind, data) = if compressed && b.len().is_multiple_of(8) && b.len() <= 38400 {
+                    encoded = self.compress.packet(b);
+                    (b'C', encoded.as_slice())
                 } else {
-                    media(ws, b'A', pts, b)
+                    (b'A', b)
+                };
+                for (i, track) in self.tracks.iter().enumerate() {
+                    if track.is_some() {
+                        media(&mut |packet| ws(i, packet), kind, pts, data)?;
+                    }
                 }
+                Ok(())
             })?;
         }
-        while let Some(s) = self.enc.pop()? {
-            let pts = s.GetSampleTime()?;
-            let b = s.ConvertToContiguousBuffer()?;
-            let n = b.GetCurrentLength()? as usize;
-            if n == 0 || n > 2097143 {
-                return Err(fail("视频帧大小异常"));
-            }
-            let mut data = vec![0; n];
-            let mut ptr = std::ptr::null_mut();
-            b.Lock(&mut ptr, None, None)?;
-            std::ptr::copy_nonoverlapping(ptr, data.as_mut_ptr(), n);
-            b.Unlock()?;
-            let key = s.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) != 0
-                || data
-                    .windows(4)
-                    .any(|w| w[..3] == [0, 0, 1] && w[3] & 31 == 5);
-            if key {
-                let mut frame = vec![(self.g.profile.height / 10) as u8, self.g.profile.fps as u8];
-                frame.extend((self.cfg.len() as u32).to_le_bytes());
-                frame.extend(&self.cfg);
-                frame.extend(data);
-                media(ws, b'J', pts, &frame)?;
-            } else {
-                media(ws, b'V', pts, &data)?;
+        for (i, track) in self.tracks.iter_mut().enumerate() {
+            let Some(track) = track else { continue };
+            let ws = &mut |packet| ws(i, packet);
+            while let Some(s) = track.enc.pop()? {
+                let pts = s.GetSampleTime()?;
+                let b = s.ConvertToContiguousBuffer()?;
+                let n = b.GetCurrentLength()? as usize;
+                if n == 0 || n > 2097143 {
+                    return Err(fail("视频帧大小异常"));
+                }
+                let mut data = vec![0; n];
+                let mut ptr = std::ptr::null_mut();
+                b.Lock(&mut ptr, None, None)?;
+                std::ptr::copy_nonoverlapping(ptr, data.as_mut_ptr(), n);
+                b.Unlock()?;
+                let h265 = self.subtype == MFVideoFormat_HEVC;
+                let (header, nal_length) = if h265 {
+                    hevc::header(&track.cfg).ok_or_else(|| fail("H.265 参数集无效"))?
+                } else {
+                    (std::borrow::Cow::Borrowed(track.cfg.as_slice()), 4)
+                };
+                let data = if h265 {
+                    hevc::sample(&data, nal_length).ok_or_else(|| fail("H.265 视频帧无效"))?
+                } else {
+                    std::borrow::Cow::Borrowed(data.as_slice())
+                };
+                let key = s.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) != 0
+                    || data.windows(4).any(|w| {
+                        w[..3] == [0, 0, 1]
+                            && if h265 {
+                                (16..=23).contains(&((w[3] >> 1) & 63))
+                            } else {
+                                w[3] & 31 == 5
+                            }
+                    });
+                if key {
+                    let mut frame =
+                        vec![(self.g.profile.height / 10) as u8, self.g.profile.fps as u8];
+                    frame.extend((header.len() as u32).to_le_bytes());
+                    frame.extend_from_slice(&header);
+                    frame.extend_from_slice(&data);
+                    media(ws, b'J', pts, &frame)?;
+                } else {
+                    media(ws, b'V', pts, &data)?;
+                }
             }
         }
-        if self.enc.credits == 0 {
+        if self.tracks.iter().flatten().all(|t| t.enc.credits == 0) {
             thread::sleep(Duration::from_millis(1));
             return Ok(());
         }
@@ -645,30 +844,39 @@ impl Capture {
             if self.g.size != (size.Width, size.Height) {
                 f.Close()?;
                 self.g.resize(size)?;
-                self.key = 0;
+                for track in self.tracks.iter_mut().flatten() {
+                    track.key = 0;
+                }
                 return Ok(());
             }
             let pts = f.SystemRelativeTime()?.Duration - self.start;
-            if self.enc.credits > 0 && timing::due(pts, self.next) {
-                if pts >= self.key {
-                    if let Ok(api) = self.enc.transform.cast::<ICodecAPI>() {
-                        let _ = api.SetValue(
-                            &CODECAPI_AVEncVideoForceKeyFrame,
-                            &windows::Win32::System::Variant::VARIANT::from(true),
-                        );
-                    }
-                    self.key = pts + 10_000_000;
-                }
+            if timing::due(pts, self.next) {
                 let s = self.g.convert(&f, pts)?;
-                if let Err(error) = self.enc.transform.ProcessInput(0, &s, 0) {
-                    if !self.g.pooled || error.code() == MF_E_NOTACCEPTING {
-                        return Err(error);
+                for track in self
+                    .tracks
+                    .iter_mut()
+                    .flatten()
+                    .filter(|t| t.enc.credits > 0)
+                {
+                    if pts >= track.key {
+                        if let Ok(api) = track.enc.transform.cast::<ICodecAPI>() {
+                            let _ = api.SetValue(
+                                &CODECAPI_AVEncVideoForceKeyFrame,
+                                &windows::Win32::System::Variant::VARIANT::from(true),
+                            );
+                        }
+                        track.key = pts + 10_000_000;
                     }
-                    self.g.disable_pool();
-                    let fallback = self.g.convert(&f, pts)?;
-                    self.enc.transform.ProcessInput(0, &fallback, 0)?;
+                    if let Err(error) = track.enc.transform.ProcessInput(0, &s, 0) {
+                        if !self.g.pooled || error.code() == MF_E_NOTACCEPTING {
+                            return Err(error);
+                        }
+                        self.g.disable_pool();
+                        let fallback = self.g.convert(&f, pts)?;
+                        track.enc.transform.ProcessInput(0, &fallback, 0)?;
+                    }
+                    track.enc.credits -= 1;
                 }
-                self.enc.credits -= 1;
                 self.next = timing::next(pts, self.next, self.g.profile.period());
             }
             f.Close()?;
@@ -682,9 +890,10 @@ unsafe fn watch(
     info: mpsc::Sender<String>,
     viewer: &window::Viewer,
     mut profile: Profile,
+    subtype: GUID,
 ) -> Result<()> {
     let mut player = sound::Player::new()?;
-    let mut video = view_video::Video::new(viewer.surface, profile, true)?;
+    let mut video = view_video::Video::with_subtype(viewer.surface, profile, true, subtype)?;
 
     let _ = info.send(
         if video.hardware() {
@@ -701,7 +910,7 @@ unsafe fn watch(
         && !state.session.stop.load(Ordering::Acquire)
         && !state.session.paused.load(Ordering::Acquire)
     {
-        if !viewer.visible() {
+        if !viewer.visible() || viewer.cap() != state.cap {
             break;
         }
 

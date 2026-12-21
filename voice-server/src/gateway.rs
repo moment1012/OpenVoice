@@ -99,17 +99,18 @@ impl Gateway {
             if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return Err("unauthorized".into());
             }
-            let id = Db::open(&self.dir)?
+            let key = digest(token);
+            let (id, name) = Db::open(&self.dir)?
                 .users
                 .iter()
-                .find(|u| u.valid(&digest(token), now()))
-                .ok_or("unauthorized")?
-                .id;
+                .find(|u| u.valid(&key, now()))
+                .map(|u| (u.id, u.display().to_owned()))
+                .ok_or("unauthorized")?;
             let screen = path == "/v1/screen";
             let channel = get("X-Channel").unwrap_or("0").parse()?;
             let stream = Upgrade(s, Cursor::new(bytes));
             return if screen {
-                self.hub.serve(stream, id, channel)
+                self.hub.serve(stream, id, channel, key, name)
             } else {
                 crate::bridge::bridge(stream, self.voice, id)
             };

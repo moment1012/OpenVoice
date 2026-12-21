@@ -14,6 +14,8 @@ mod echo;
 #[cfg(any(windows, test))]
 mod health;
 #[cfg(windows)]
+mod image;
+#[cfg(windows)]
 mod loopback;
 #[cfg(all(feature = "memory-diag", any(windows, test)))]
 mod memory;
@@ -37,12 +39,25 @@ mod stream_buffer;
 mod ui;
 #[cfg(any(windows, test))]
 mod update;
+#[cfg(any(windows, test))]
+mod upload;
 #[cfg(windows)]
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
 #[cfg(windows)]
 fn main() {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--chat-editor")) {
+        ui::run_editor();
+        return;
+    }
+    // First-run health dialogs and media workers do not need text services.
+    unsafe {
+        use windows_sys::Win32::{
+            System::Threading::GetCurrentThreadId, UI::Input::Ime::ImmDisableIME,
+        };
+        ImmDisableIME(GetCurrentThreadId());
+    }
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--screen-worker")) {
         screen::run_worker();
         return;

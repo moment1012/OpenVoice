@@ -65,7 +65,7 @@ impl Service {
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
-        let verb = if matches!(path, "me" | "users") {
+        let verb = if matches!(path, "me" | "users" | "channels") {
             "GET"
         } else {
             "POST"
@@ -121,7 +121,7 @@ fn rejected(s: UdpSocket, session: Session, key: Key) {
         &Packet {
             id: 1,
             session,
-            seq: 2,
+            seq: 3,
             body: vec![PING],
         }
         .seal(&key, false),
@@ -259,4 +259,72 @@ fn invitation_registration() {
     }
     reg(&srv, "测试", "123456", "wrong", 429);
     srv.login("123456", 200);
+}
+
+#[test]
+fn login_is_independent_but_voice_moves_once() {
+    let store =
+        Store(std::env::temp_dir().join(format!("handoff-{:x}", u128::from_le_bytes(random()))));
+    assert!(store.admin(&["init"], ""));
+    assert!(store.admin(&["add", "小明"], "secret1"));
+    let srv = store.run();
+    let pc = srv.login("secret1", 200);
+    let a = pc["token"].as_str().unwrap();
+    let k = srv.grant(a);
+    let (udp, sid) = srv.join(k);
+    let phone = srv.login("secret1", 200);
+    let b = phone["token"].as_str().unwrap();
+    assert_ne!(a, b);
+    srv.call("me", a, Value::Null, 200);
+    assert_eq!(
+        srv.call("channels", b, Value::Null, 200)[0]["server_online"],
+        1
+    );
+    let manual = json!({"resume":false});
+    let resume = json!({"resume":true});
+    srv.call("voice", b, resume.clone(), 423);
+    srv.call("voice", b, json!({"resume":"no"}), 400);
+    let check_ping = |s: &UdpSocket, session, key: &Key| {
+        s.send(
+            &Packet {
+                id: 1,
+                session,
+                seq: 2,
+                body: vec![PING],
+            }
+            .seal(key, false),
+        )
+        .unwrap();
+        let mut buf = [0; MAX_PACKET];
+        let n = s.recv(&mut buf).unwrap();
+        assert!(Packet::open(&buf[..n], key, true).is_some());
+    };
+    check_ping(&udp, sid, &k);
+    let data = srv.call("voice", b, manual.clone(), 200);
+    let h = data["key"].as_str().unwrap();
+    let k2 = std::array::from_fn(|i| u8::from_str_radix(&h[i * 2..i * 2 + 2], 16).unwrap());
+    let (udp2, sid2) = srv.join(k2);
+    rejected(udp, sid, k);
+    for _ in 0..2 {
+        srv.call("voice", a, resume.clone(), 423);
+    }
+    srv.call("me", a, Value::Null, 200);
+    check_ping(&udp2, sid2, &k2);
+    drop(srv);
+    let srv = store.run();
+    srv.call("voice", a, resume.clone(), 423);
+    srv.call("voice", b, resume.clone(), 200);
+    srv.call("voice", a, manual.clone(), 200);
+    srv.call("voice", b, Value::Null, 409);
+    let phone_key = srv.grant(b);
+    let (phone_udp, phone_sid) = srv.join(phone_key);
+    srv.call("logout", a, Value::Null, 200);
+    srv.call("me", a, Value::Null, 401);
+    srv.call("me", b, Value::Null, 200);
+    check_ping(&phone_udp, phone_sid, &phone_key);
+    let c = srv.login("secret1", 200);
+    assert!(store.admin(&["revoke", "小明"], ""));
+    for token in [b, c["token"].as_str().unwrap()] {
+        srv.call("me", token, Value::Null, 401);
+    }
 }

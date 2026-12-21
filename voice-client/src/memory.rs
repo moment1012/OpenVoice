@@ -321,16 +321,20 @@ fn write_log(mut file: File, rx: mpsc::Receiver<Option<Sample>>, start: Instant)
     file.flush()
 }
 pub fn start() -> io::Result<thread::JoinHandle<io::Result<()>>> {
+    #[cfg(windows)]
+    let path = crate::image::Image::open()?.path;
+    #[cfg(not(windows))]
+    let path = std::env::current_exe()?;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis();
-    let path = std::env::current_exe()?.with_file_name(format!("memory-v3-{now}.txt"));
+    let path = path.with_file_name(format!("memory-v3-{now}.txt"));
     start_at(path)
 }
 fn start_at(path: std::path::PathBuf) -> io::Result<thread::JoinHandle<io::Result<()>>> {
     let mut file = File::create_new(path)?;
-    write!(file,"# private-voice {} memory diagnostic V3 | MiB | - unavailable or not sampled | columns overlap, do not sum\r\nms event WS privateWS privateCommit rustHeap modelWS handles models loopbacks echoPaths liveSockets online muted monitor echoSetting screen dropped\r\n",env!("CARGO_PKG_VERSION"))?;
+    write!(file,"# {} {} memory diagnostic V3 | MiB | - unavailable or not sampled | columns overlap, do not sum\r\nms event WS privateWS privateCommit rustHeap modelWS handles models loopbacks echoPaths liveSockets online muted monitor echoSetting screen dropped\r\n",env!("CARGO_PKG_NAME"),env!("CARGO_PKG_VERSION"))?;
     let (tx, rx) = mpsc::sync_channel(64);
     let start = Instant::now();
     let worker = thread::Builder::new()
@@ -413,6 +417,12 @@ mod tests {
         mark("b4_released");
         finish(worker).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
+        let header = format!(
+            "# {} {} memory diagnostic V3 ",
+            env!("CARGO_PKG_NAME"),
+            env!("CARGO_PKG_VERSION")
+        );
+        assert!(text.starts_with(&header), "{header}");
         assert!(text.contains(" sample "));
         assert!(text.contains(" b4_released "));
         assert!(text.lines().last().unwrap().contains(" exit "));

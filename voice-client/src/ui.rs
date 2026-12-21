@@ -17,7 +17,10 @@ use voice_client::volume::{GainMode, MAX_GATE, MAX_PERCENT};
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::Gdi::*,
-    System::LibraryLoader::GetModuleHandleW,
+    System::{
+        LibraryLoader::GetModuleHandleW,
+        SystemServices::{SS_NOTIFY, SS_OWNERDRAW},
+    },
     UI::{
         Controls::{
             InitCommonControlsEx, DRAWITEMSTRUCT, EM_SETMARGINS, ICC_BAR_CLASSES,
@@ -45,8 +48,7 @@ const GEAR: usize = 36;
 const FIXED: usize = 37;
 const FIXED_LABEL: usize = 38;
 const FIXED_VALUE: usize = 39;
-const PREV: usize = 43;
-const NEXT: usize = 44;
+const ROSTER_SCROLL: usize = 43;
 const OFF: usize = 45;
 const MANUAL: usize = 46;
 const MODE_LABEL: usize = 47;
@@ -54,14 +56,26 @@ const MIC: usize = 49;
 const SPEAKER: usize = 50;
 const ECHO: usize = 51;
 const REGISTER: usize = 52;
+const DISPLAY_ID: usize = 54;
 const SYSTEM_CHECK: usize = 53;
 const CHANNEL: usize = 55;
 const BASE: usize = 56;
-const ROWS: usize = 3;
-const COUNT: usize = BASE + 3 * ROWS;
+const ROWS: usize = 5;
+const PEER_SLIDER: usize = BASE + ROWS;
+const PEER_VALUE: usize = PEER_SLIDER + 1;
+const PEER_MUTE: usize = PEER_SLIDER + 2;
+const COUNT: usize = PEER_MUTE + ROWS;
+const TOGGLE_PEER: u32 = WM_APP + 83;
+const MIC_X: i32 = WORK_INNER_X + WORK_INNER_W - 28;
+const MEMBER_W: i32 = WORK_INNER_W - 34;
+const MEMBER_MENU: u32 = WM_APP + 82;
 const SETTINGS: usize = 18;
 const CLOSE_REQUEST: usize = 19;
 const ACTION: u32 = WM_APP + 2;
+// Tray actions share the ACTION queue with child control ids. Keep them above
+// every control id (21 is a login edit), so neither can alias the other.
+const HIDE_TO_TRAY: usize = 0x7f00;
+const RESTORE_WINDOW: usize = 0x7f01;
 const LOGIN: usize = 10;
 const JOIN: usize = 11;
 const MUTE: usize = 12;
@@ -79,8 +93,24 @@ const FONT_PRIMARY: usize = 3;
 const FONT_SECTION: usize = 4;
 const FONT_BUTTON: usize = 5;
 const FONT_NUM: usize = 6;
-mod paint;
-use paint::{BG, CARD, MINT, PANEL, SUB, TEXT};
+pub(super) const MAIN_W: i32 = WORK_X + 247;
+const AUDIO_EXTRA: i32 = 60;
+const AUDIO_INNER_W: i32 = WORK_INNER_W + AUDIO_EXTRA;
+pub(super) const MAIN_H: i32 = 392;
+pub(super) const CONSOLE_W: i32 = 52;
+const RAIL_X: i32 = (CONSOLE_W - 48) / 2;
+pub(super) const WORK_X: i32 = CONSOLE_W + 1;
+pub(super) const WORK_W: i32 = MAIN_W - WORK_X;
+pub(super) const WORK_INNER_X: i32 = WORK_X + 8;
+pub(super) const WORK_INNER_W: i32 = WORK_W - 20;
+pub(super) const HEADER_H: i32 = 46;
+pub(super) const FOOTER_Y: i32 = MAIN_H - 34;
+pub(super) const CHAT_W: i32 = 324;
+mod chat;
+pub(crate) use chat::run_editor;
+const CHAT: usize = 35;
+pub(crate) mod paint;
+use paint::{ACCENT_TEXT, BG, LIVE, SHELL, SUB, TEXT, WELL};
 unsafe fn text(win: HWND) -> String {
     let mut buf = vec![0; GetWindowTextLengthW(win) as usize + 1];
     let n = GetWindowTextW(win, buf.as_mut_ptr(), buf.len() as i32);
@@ -89,28 +119,6 @@ unsafe fn text(win: HWND) -> String {
 unsafe fn set(win: HWND, s: &str) {
     SetWindowTextW(win, wide(s).as_ptr());
     InvalidateRect(win, null(), 1);
-}
-unsafe fn gear(dc: HDC, r: RECT, background: u32) {
-    let cx = (r.left + r.right) / 2;
-    let cy = (r.top + r.bottom) / 2;
-    let radius = (r.bottom - r.top) as f32 * 0.33;
-    let points: [POINT; 32] = std::array::from_fn(|i| {
-        let a = (i as f32 + 0.5) * std::f32::consts::TAU / 32.;
-        let len = radius * if i % 4 == 0 || i % 4 == 3 { 1. } else { 0.74 };
-        POINT {
-            x: cx + (len * a.cos()).round() as i32,
-            y: cy + (len * a.sin()).round() as i32,
-        }
-    });
-    let pen = SelectObject(dc, GetStockObject(NULL_PEN));
-    let brush = SelectObject(dc, GetStockObject(DC_BRUSH));
-    SetDCBrushColor(dc, TEXT);
-    Polygon(dc, points.as_ptr(), points.len() as i32);
-    SetDCBrushColor(dc, background);
-    let hole = (radius * 0.35).round() as i32;
-    Ellipse(dc, cx - hole, cy - hole, cx + hole + 1, cy + hole + 1);
-    SelectObject(dc, brush);
-    SelectObject(dc, pen);
 }
 unsafe extern "system" fn proc(win: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     if msg >= 0xc000 && msg == RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) {
@@ -121,7 +129,7 @@ unsafe extern "system" fn proc(win: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
         TRAY => {
             match l as u32 {
                 WM_LBUTTONUP => {
-                    PostMessageW(win, ACTION, 21, 0);
+                    PostMessageW(win, ACTION, RESTORE_WINDOW, 0);
                 }
                 WM_RBUTTONUP | WM_CONTEXTMENU => {
                     PostMessageW(win, ACTION, MENU, 0);
@@ -134,7 +142,11 @@ unsafe extern "system" fn proc(win: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
             PostMessageW(win, ACTION, CLOSE_REQUEST, 0);
             0
         }
-        WM_HSCROLL if l != 0 => {
+        WM_VSCROLL if l != 0 && GetDlgCtrlID(l as HWND) as usize == chat::SCROLL => {
+            chat::drag_history(win, l as HWND);
+            0
+        }
+        WM_HSCROLL | WM_VSCROLL if l != 0 => {
             // Native trackbars may dirty only the two thumb positions. Our
             // filled track changes between them too. Coalesce rapid moves
             // into the next paint of this control without erasing it first.
@@ -151,7 +163,18 @@ unsafe extern "system" fn proc(win: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
             0
         }
         WM_COMMAND if (w >> 16) == 0 => {
-            PostMessageW(win, ACTION, w & 65535, 0);
+            let id = w & 65535;
+            if (PEER_MUTE..COUNT).contains(&id) && l != 0 {
+                // Bind the click to this participant even if the roster changes before dispatch.
+                PostMessageW(
+                    win,
+                    TOGGLE_PEER,
+                    id,
+                    GetWindowLongPtrW(l as HWND, GWLP_USERDATA),
+                );
+            } else {
+                PostMessageW(win, ACTION, id, 0);
+            }
             0
         }
         WM_ERASEBKGND => {
@@ -162,31 +185,69 @@ unsafe extern "system" fn proc(win: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
             use windows_sys::Win32::UI::Controls::{NMCUSTOMDRAW, NMHDR, NM_CUSTOMDRAW};
             let hdr = &*(l as *const NMHDR);
             let id = hdr.idFrom;
+            if id == chat::HISTORY && hdr.code == windows::Win32::UI::Controls::RichEdit::EN_LINK {
+                return chat::link(l);
+            }
             if hdr.code == NM_CUSTOMDRAW
-                && (matches!(id, INPUT | OUTPUT | THRESHOLD | FIXED)
-                    || (BASE..COUNT).contains(&id) && (id - BASE) % 3 == 1)
+                && (matches!(
+                    id,
+                    INPUT | OUTPUT | THRESHOLD | FIXED | ROSTER_SCROLL | chat::SCROLL
+                ) || id == PEER_SLIDER)
             {
                 return paint::slider(&*(l as *const NMCUSTOMDRAW));
             }
             DefWindowProcW(win, msg, w, l)
         }
-        WM_DRAWITEM if l != 0 => {
-            paint::button(&*(l as *const DRAWITEMSTRUCT));
+        WM_MEASUREITEM if l != 0 && w == 0 => {
+            paint::measure_choice(
+                win,
+                &mut *(l as *mut windows_sys::Win32::UI::Controls::MEASUREITEMSTRUCT),
+            );
             1
         }
-        WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT => {
+        WM_DRAWITEM if l != 0 => {
+            let item = &*(l as *const DRAWITEMSTRUCT);
+            if item.CtlType == windows_sys::Win32::UI::Controls::ODT_MENU {
+                paint::choice(win, item);
+            } else if item.CtlType == windows_sys::Win32::UI::Controls::ODT_STATIC {
+                // STATIC asks to draw synchronously on WM_SETTEXT. Keep the
+                // previous complete row until paint::display handles WM_PAINT.
+                InvalidateRect(item.hwndItem, null(), 0);
+            } else {
+                paint::button(item);
+            }
+            1
+        }
+        WM_CTLCOLORBTN | WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT => {
             let dc = w as HDC;
-            let id = GetDlgCtrlID(l as HWND);
-            let color = match id as usize {
-                21..=23 => PANEL,
-                7 | 24 | BASE.. => CARD,
+            let id = GetDlgCtrlID(l as HWND) as usize;
+            let color = match id {
+                21..=23 | chat::EDITOR | PEER_VALUE => WELL,
+                SETTINGS_TITLE
+                | 2
+                | 8
+                | 9
+                | chat::TITLE
+                | chat::STATUS
+                | GEAR
+                | JOIN
+                | SHARE
+                | CHAT
+                | WATCH
+                | SHIELD
+                | CHANNEL
+                | DISPLAY_ID
+                | SYSTEM_CHECK
+                | LOGOUT
+                | MONITOR => SHELL,
                 _ => BG,
             };
             SetTextColor(
                 dc,
-                match id as usize {
-                    9 | 29..=31 | FIXED_VALUE => MINT,
-                    3..=6 | 8 | 32..=34 | FIXED_LABEL | MODE_LABEL | BASE.. => SUB,
+                match id {
+                    9 => LIVE,
+                    29..=31 | FIXED_VALUE | PEER_VALUE => ACCENT_TEXT,
+                    3..=6 | 8 | 32..=34 | FIXED_LABEL | MODE_LABEL | chat::STATUS => SUB,
                     _ => TEXT,
                 },
             );
@@ -195,7 +256,7 @@ unsafe extern "system" fn proc(win: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
             GetStockObject(DC_BRUSH) as _
         }
         WM_SIZE if w == SIZE_MINIMIZED as usize => {
-            PostMessageW(win, ACTION, 20, 0);
+            PostMessageW(win, ACTION, HIDE_TO_TRAY, 0);
             0
         }
         WM_DESTROY => {
@@ -217,6 +278,14 @@ unsafe fn icon(instance: HINSTANCE, size: i32) -> HICON {
     )
 }
 type LoginResult = Result<Account, String>;
+/// How `clear_channel` treats a running share or watch session.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Sharing {
+    /// Leaving or ended: drop the session.
+    Stop,
+    /// Reconnecting: keep the session paused until the roster returns.
+    Pause,
+}
 struct Ui {
     checking: Option<std::process::Child>,
     owner_job: Option<owner::Job>,
@@ -242,15 +311,19 @@ struct Ui {
     peers: Vec<(u32, String, bool)>,
     own: Option<(u32, String, bool)>,
     menus: Option<Receiver<Result<Vec<serde_json::Value>, String>>>,
+    rename: Option<Receiver<std::result::Result<Option<String>, String>>>,
     names: Option<Receiver<voice_client::Names>>,
     switch: Option<usize>,
-    presence: Option<Receiver<u32>>,
-    live: Option<u32>,
+    presence: Option<Receiver<Option<voice_server::chat_wire::Feed>>>,
+    live: Vec<voice_server::chat_wire::Broadcast>,
     offset: usize,
+    wheel_delta: i32,
+    expanded: Option<u32>,
+    restore_volume: [u8; 256],
     latency: crate::Latency,
     settings: Settings,
     changed: Option<std::time::Instant>,
-    meter: Option<i16>,
+    chat: chat::Chat,
     tray: NOTIFYICONDATAW,
     tray_present: bool,
     monitoring: bool,
@@ -299,9 +372,9 @@ impl Ui {
             let dpi = crate::compat::dpi(self.win);
             let px = |n| n * dpi / 96;
             let height = if self.own.is_some() || self.online {
-                28
+                32
             } else {
-                198
+                248
             };
             let mut r = RECT::default();
             GetClientRect(c, &mut r);
@@ -311,11 +384,18 @@ impl Ui {
                     null_mut(),
                     0,
                     0,
-                    px(336),
+                    px(if height == 32 { MEMBER_W } else { WORK_INNER_W }),
                     px(height),
                     SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
                 );
             }
+        }
+        if id == 9 {
+            // The latency subclass schedules its own non-erasing paint.
+            if text(self.controls[id]) != s {
+                SetWindowTextW(self.controls[id], wide(s).as_ptr());
+            }
+            return;
         }
         set(self.controls[id], s)
     }
@@ -337,37 +417,13 @@ impl Ui {
             let id = MIC + i;
             let selected = &self.settings.devices[i];
             if selection == Some(id) {
-                let menu = CreatePopupMenu();
-                if menu.is_null() {
-                    return;
-                }
-                for (index, (key, name)) in list.iter().enumerate() {
-                    let flags = if key == selected {
-                        MF_CHECKED
-                    } else {
-                        MF_STRING
-                    };
-                    AppendMenuW(
-                        menu,
-                        flags,
-                        index + 1,
-                        wide(&name.replace('&', "&&")).as_ptr(),
-                    );
-                }
-                let mut rect = RECT::default();
-                GetWindowRect(self.controls[id], &mut rect);
-                let cmd = TrackPopupMenu(
-                    menu,
-                    TPM_RETURNCMD,
-                    rect.left,
-                    rect.bottom,
-                    0,
-                    self.win,
-                    null(),
-                );
-                DestroyMenu(menu);
-                if cmd > 0 {
-                    if let Some((key, _)) = list.get(cmd as usize - 1) {
+                let names: Vec<_> = list.iter().map(|(_, name)| name.clone()).collect();
+                let active = list
+                    .iter()
+                    .position(|(key, _)| key == selected)
+                    .unwrap_or(usize::MAX);
+                if let Some(index) = self.choices_menu(id, &names, active) {
+                    if let Some((key, _)) = list.get(index) {
                         if key != selected {
                             self.settings.devices[i] = key.clone();
                             self.save();
@@ -423,23 +479,82 @@ impl Ui {
         }
         SendMessageW(self.controls[FIXED], TBM_SETPOS, 1, v.fixed() as isize);
     }
-    fn watch_target(&self) -> Option<u32> {
-        self.live
-            .filter(|host| self.peers.iter().any(|(id, _, _)| id == host))
+    unsafe fn choose_stream(&mut self) {
+        let Some(a) = &self.account else { return };
+        let watching = self
+            .screen
+            .as_ref()
+            .filter(|s| !s.publish)
+            .map(|s| s.host.get());
+        let streams: Vec<_> = self.live.iter().filter(|v| v.host != a.id).collect();
+        let mut names: Vec<_> = streams
+            .iter()
+            .map(|s| format!("{}  ·  {}", s.room, s.name))
+            .collect();
+        let selected = streams.iter().position(|s| Some(s.host) == watching);
+        if watching.is_some() {
+            names.push("停止观看".to_string())
+        }
+        let index = if names.len() == 1
+            || watching.is_some() && streams.len() == 1 && selected.is_some()
+        {
+            if watching.is_some() {
+                streams.len()
+            } else {
+                0
+            }
+        } else {
+            let Some(i) = self.choices_menu(WATCH, &names, selected.unwrap_or(usize::MAX)) else {
+                return;
+            };
+            i
+        };
+        let Some(stream) = streams.get(index) else {
+            self.screen = None;
+            self.label(8, "已停止观看");
+            self.screen_controls();
+            return;
+        };
+        if Some(stream.host) == watching {
+            return;
+        }
+        let worker = match crate::screen::Remote::new(false) {
+            Ok(w) => w,
+            Err(e) => {
+                self.label(8, &format!("无法启动观看 · {e}"));
+                return;
+            }
+        };
+        self.screen = None;
+        if worker.start(a, None, &self.peers, stream.host).is_err() {
+            self.label(8, "无法连接观看进程");
+        } else {
+            self.screen = Some(worker);
+            self.label(8, "正在连接共享服务器…");
+        }
+        self.screen_controls();
     }
     unsafe fn screen_controls(&self) {
-        let active = self.online && !self.leaving && !self.configuring && !self.local;
+        self.chat_button();
+        let shown = self.account.is_some() && !self.local;
+        let active = shown && self.online && !self.leaving;
         for id in [SHARE, WATCH] {
             let own = self
                 .screen
                 .as_ref()
                 .is_some_and(|s| s.publish == (id == SHARE));
-            ShowWindow(self.controls[id], if active { SW_SHOW } else { SW_HIDE });
+            ShowWindow(self.controls[id], if shown { SW_SHOW } else { SW_HIDE });
             EnableWindow(
                 self.controls[id],
-                ((own || self.picker.is_none())
+                (active
+                    && (own || self.picker.is_none())
                     && (own
-                        || id == WATCH && (self.watch_target().is_some() || self.screen.is_some())
+                        || id == WATCH
+                            && (self
+                                .live
+                                .iter()
+                                .any(|s| self.account.as_ref().is_some_and(|a| s.host != a.id))
+                                || self.screen.is_some())
                         || id == SHARE && crate::compat::PUBLISH.picture && self.screen.is_none()))
                     as i32,
             );
@@ -447,6 +562,7 @@ impl Ui {
                 id,
                 match (id == SHARE, own) {
                     (true, true) => "停止共享",
+                    (false, true) if self.live.len() > 1 => "切换观看",
                     (false, true) => "停止观看",
                     (true, false) if !crate::compat::PUBLISH.picture => "系统仅可观看",
                     (true, false) => "共享屏幕",
@@ -457,7 +573,7 @@ impl Ui {
         }
     }
     fn member_label(&self, id: u32, name: &str, muted: bool, own: bool) -> String {
-        let live = if self.live == Some(id) {
+        let live = if self.live.iter().any(|v| v.host == id) {
             "（直播中）"
         } else {
             ""
@@ -466,68 +582,230 @@ impl Ui {
         let status = if muted { "闭麦" } else { "在线" };
         format!("{name}{live}{me}  ·  {status}")
     }
+    unsafe fn scroll_to(&mut self, offset: usize) {
+        let next = offset.min(self.peers.len().saturating_sub(ROWS));
+        if next != self.offset && !self.configuring {
+            self.offset = next;
+            let expanded = self.expanded.take().is_some();
+            self.draw_roster();
+            if expanded {
+                InvalidateRect(self.win, null(), 1);
+            }
+        }
+    }
+    unsafe fn scroll_wheel(&mut self, delta: i16) {
+        // Precision wheels and touchpads may send a fraction of a detent.
+        self.wheel_delta += i32::from(delta);
+        let steps = self.wheel_delta / WHEEL_DELTA as i32;
+        self.wheel_delta %= WHEEL_DELTA as i32;
+        self.scroll_to(self.offset.saturating_add_signed(-steps as isize));
+    }
     unsafe fn render_peers(&mut self) {
         self.screen_controls();
         if let Some(s) = &self.screen {
             s.roster(&self.peers)
         }
+        self.draw_roster();
+    }
+    unsafe fn draw_roster(&mut self) {
         let visible = self.account.is_some() && !self.configuring;
-        if let Some((id, name, muted)) = &self.own {
-            self.label(24, &self.member_label(*id, name, *muted, true));
+        if let Some((id, name, _)) = &self.own {
+            self.label(24, &self.member_label(*id, name, self.muted, true));
         } else if self.online {
             self.label(24, "已加入频道");
         }
         let len = self.peers.len();
-        if self.offset >= len {
-            self.offset = len.saturating_sub(1) / ROWS * ROWS;
+        let limit = len.saturating_sub(ROWS);
+        self.offset = self.offset.min(limit);
+        let bar = self.controls[ROSTER_SCROLL];
+        if visible && limit > 0 {
+            if SendMessageW(bar, windows_sys::Win32::UI::Controls::TBM_GETRANGEMAX, 0, 0)
+                != limit as isize
+            {
+                SendMessageW(bar, TBM_SETRANGEMAX, 1, limit as isize);
+            }
+            SendMessageW(bar, TBM_SETPOS, 1, self.offset as isize);
+            ShowWindow(bar, SW_SHOW);
+        } else {
+            self.wheel_delta = 0;
+            ShowWindow(bar, SW_HIDE);
         }
-        for id in [PREV, NEXT] {
-            ShowWindow(
+        let was_expanded = self.expanded;
+        let rows = &self.peers[self.offset..len.min(self.offset + ROWS)];
+        let index = self
+            .expanded
+            .and_then(|id| rows.iter().position(|r| r.0 == id));
+        if !visible || index.is_none() || self.leaving {
+            self.expanded = None;
+        }
+        let dpi = crate::compat::dpi(self.win);
+        let px = |v: i32| v * dpi / 96;
+        let place = |id: usize, y: i32| {
+            let x = match id {
+                MUTE | PEER_MUTE..COUNT => MIC_X,
+                PEER_SLIDER => WORK_INNER_X + 10,
+                PEER_VALUE => WORK_INNER_X + WORK_INNER_W - 63,
+                _ => WORK_INNER_X,
+            };
+            SetWindowPos(
                 self.controls[id],
-                if visible && len > ROWS {
-                    SW_SHOW
+                null_mut(),
+                px(x),
+                px(y),
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        };
+        if visible {
+            place(
+                MUTE,
+                if self.online || self.own.is_some() {
+                    88
                 } else {
-                    SW_HIDE
+                    54
                 },
             );
+        } else {
+            ShowWindow(self.controls[MUTE], SW_HIDE);
         }
-        EnableWindow(self.controls[PREV], (self.offset > 0) as i32);
-        EnableWindow(self.controls[NEXT], (self.offset + ROWS < len) as i32);
+        let mut y = 120;
         for i in 0..ROWS {
-            let base = BASE + 3 * i;
-            let row = self.peers.get(i + self.offset);
-            for &control in &self.controls[base..base + 3] {
-                ShowWindow(
-                    control,
-                    if visible && row.is_some() {
-                        SW_SHOW
-                    } else {
-                        SW_HIDE
-                    },
-                );
-            }
-            if let Some((id, name, muted)) = row {
-                self.label(base, &self.member_label(*id, name, *muted, false));
-                let p = self
+            let control = BASE + i;
+            if let Some((id, name, muted)) = rows.get(i).filter(|_| visible) {
+                let zero = self
                     .settings
                     .levels
                     .peer(*id)
-                    .map_or(100, |level| level.percent());
-                SendMessageW(self.controls[base + 1], TBM_SETPOS, 1, p as isize);
-                self.label(base + 2, &format!("{p}%"));
+                    .is_some_and(|v| v.percent() == 0);
+                let muted_name;
+                let caption = if zero {
+                    muted_name = format!("{name}（已静音）");
+                    &muted_name
+                } else {
+                    name
+                };
+                SetWindowLongPtrW(self.controls[control], GWLP_USERDATA, *id as isize);
+                self.label(control, &self.member_label(*id, caption, *muted, false));
+                place(control, y);
+                let mic = PEER_MUTE + i;
+                SetWindowLongPtrW(self.controls[mic], GWLP_USERDATA, *id as isize);
+                self.label(
+                    mic,
+                    if zero {
+                        "取消成员静音"
+                    } else {
+                        "静音该成员"
+                    },
+                );
+                EnableWindow(self.controls[mic], (self.online && !self.leaving) as i32);
+                place(mic, y + 3);
+                y += 34;
+                if Some(*id) == self.expanded {
+                    for c in [PEER_SLIDER, PEER_VALUE] {
+                        place(c, y + 2);
+                    }
+                    y += 32;
+                }
+            } else {
+                ShowWindow(self.controls[control], SW_HIDE);
+                ShowWindow(self.controls[PEER_MUTE + i], SW_HIDE);
             }
+        }
+        if let Some(peer) = self.expanded {
+            let p = self.settings.levels.peer(peer).map_or(100, |v| v.percent());
+            self.peer_readout(p);
+        } else {
+            for id in [PEER_SLIDER, PEER_VALUE] {
+                ShowWindow(self.controls[id], SW_HIDE);
+            }
+        }
+        if was_expanded != self.expanded || self.expanded.is_some() {
+            let roster = RECT {
+                left: px(WORK_X),
+                top: px(HEADER_H),
+                right: px(MAIN_W),
+                bottom: px(FOOTER_Y),
+            };
+            InvalidateRect(self.win, &roster, 1);
+        }
+    }
+    unsafe fn member_menu(&mut self, id: usize, peer: u32) {
+        if !(BASE..PEER_SLIDER).contains(&id)
+            || !self.online
+            || self.leaving
+            || self
+                .peers
+                .get(self.offset + id - BASE)
+                .is_none_or(|r| r.0 != peer)
+        {
+            return;
+        }
+        self.expanded = if self.expanded == Some(peer) {
+            None
+        } else {
+            Some(peer)
+        };
+        self.render_peers();
+        InvalidateRect(self.win, null(), 1);
+    }
+    unsafe fn peer_readout(&self, p: u8) {
+        let slider = self.controls[PEER_SLIDER];
+        if SendMessageW(slider, TBM_GETPOS, 0, 0) != p as isize {
+            SendMessageW(slider, TBM_SETPOS, 1, p as isize);
+            InvalidateRect(slider, null(), 0);
+        }
+        self.label(PEER_VALUE, &format!("{p}%"));
+    }
+    unsafe fn toggle_peer(&mut self, control: usize, peer: u32) {
+        if !self.online
+            || self.leaving
+            || !(PEER_MUTE..COUNT).contains(&control)
+            || IsWindowVisible(self.controls[control]) == 0
+            || self
+                .peers
+                .get(self.offset + control - PEER_MUTE)
+                .is_none_or(|r| r.0 != peer)
+        {
+            return;
+        }
+        self.peer_volume(peer, None);
+    }
+    unsafe fn peer_volume(&mut self, peer: u32, value: Option<u8>) {
+        let Some(level) = self.settings.levels.peer(peer) else {
+            return;
+        };
+        let old = level.percent();
+        let last = &mut self.restore_volume[peer as usize - 1];
+        if old > 0 {
+            *last = old;
+        }
+        let p = value.unwrap_or(if old == 0 { *last } else { 0 });
+        if old == p {
+            return;
+        }
+        self.settings.set_peer(peer, p);
+        self.changed = Some(Instant::now());
+        if self.expanded == Some(peer) {
+            self.peer_readout(p);
+        }
+        if (old == 0) != (p == 0) {
+            self.render_peers();
         }
     }
     unsafe fn slide(&mut self, id: usize) {
         if id >= COUNT {
             return;
         }
-        let p = SendMessageW(self.controls[id], TBM_GETPOS, 0, 0) as u8;
-        if id >= BASE && (id - BASE) % 3 == 1 {
-            if let Some(&(peer, _, _)) = self.peers.get(self.offset + (id - BASE) / 3) {
-                self.settings.set_peer(peer, p);
-                self.label(id + 1, &format!("{p}%"));
-                self.changed = Some(Instant::now());
+        let pos = SendMessageW(self.controls[id], TBM_GETPOS, 0, 0);
+        if id == ROSTER_SCROLL {
+            self.scroll_to(pos as usize);
+            return;
+        }
+        let p = pos as u8;
+        if id == PEER_SLIDER {
+            if let Some(peer) = self.expanded {
+                self.peer_volume(peer, Some(p));
             }
             return;
         }
@@ -562,51 +840,85 @@ impl Ui {
         self.label(id + 3, &label);
         self.changed = Some(std::time::Instant::now());
     }
+    /// Channel state shared by leaving, reconnecting and a closed call. The
+    /// share session is released first, then the pending picker.
+    unsafe fn clear_channel(&mut self, sharing: Sharing) {
+        match sharing {
+            Sharing::Stop => self.screen = None,
+            Sharing::Pause => {
+                if let Some(s) = &self.screen {
+                    s.pause();
+                    // The paused worker survives, so cancel its open picker.
+                    if let Some((worker, id)) = &self.picker {
+                        worker.cancel(*id);
+                    }
+                }
+            }
+        }
+        self.picker = None;
+        self.online = false;
+        self.names = None;
+        self.presence = None;
+        self.live.clear();
+        self.chat.reset(self.win);
+        self.own = None;
+    }
     fn can_update(&self) -> bool {
         self.pending.is_none() && !self.leaving && self.owner_job.is_none()
+    }
+    unsafe fn chat_button(&self) {
+        EnableWindow(
+            self.controls[CHAT],
+            (self.online && !self.leaving && !self.local) as i32,
+        );
+        self.label(CHAT, &self.chat.caption());
     }
     unsafe fn update_button(&self) {
         let ready = self.updates.ready();
         ShowWindow(
             self.controls[1],
-            if !self.configuring && !ready {
+            if self.account.is_none() {
                 SW_SHOW
             } else {
                 SW_HIDE
             },
         );
-        ShowWindow(
-            self.controls[UPDATE],
-            if !self.configuring && ready {
-                SW_SHOW
-            } else {
-                SW_HIDE
-            },
-        );
+        let was_ready = GetWindowLongW(self.controls[UPDATE], GWL_STYLE) as u32 & WS_VISIBLE != 0;
+        ShowWindow(self.controls[UPDATE], if ready { SW_SHOW } else { SW_HIDE });
+        if ready != was_ready {
+            InvalidateRect(self.win, null(), 1);
+        }
         EnableWindow(self.controls[UPDATE], (self.can_update()) as i32);
     }
     unsafe fn show(&mut self) {
         let logged = self.account.is_some();
         let owner = self.account.as_ref().is_some_and(Account::owner);
-        ShowWindow(
-            self.controls[SHIELD],
-            if owner && !self.configuring {
-                SW_SHOW
-            } else {
-                SW_HIDE
-            },
-        );
-        EnableWindow(self.controls[SHIELD], self.owner_job.is_none() as i32);
-        if !self.local {
-            let title = self
-                .account
-                .as_ref()
-                .map(Account::title)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("OpenVoice");
-            self.label(1, title);
-        }
         self.configuring &= logged;
+        // ShowWindow can paint each new child over the previous page before
+        // fit_workspace resizes the frame. Present only the finished layout.
+        // WM_SETREDRAW(TRUE) would also unhide a window parked in the tray.
+        let switching = IsWindowVisible(self.win) != 0
+            && IsIconic(self.win) == 0
+            && ((IsWindowVisible(self.controls[MIC]) != 0) != self.configuring);
+        if switching {
+            SendMessageW(self.win, WM_SETREDRAW, 0, 0);
+        }
+        self.layout_page(logged, owner);
+        if switching {
+            SendMessageW(self.win, WM_SETREDRAW, 1, 0);
+            RedrawWindow(
+                self.win,
+                null(),
+                null_mut(),
+                RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW,
+            );
+        }
+    }
+
+    unsafe fn layout_page(&mut self, logged: bool, owner: bool) {
+        ShowWindow(self.controls[SHIELD], if owner { SW_SHOW } else { SW_HIDE });
+        EnableWindow(self.controls[SHIELD], self.owner_job.is_none() as i32);
+
         self.registering &= !logged;
         let multiple = self.account.as_ref().is_some_and(|a| a.channels.len() > 1);
         ShowWindow(
@@ -652,29 +964,21 @@ impl Ui {
             );
         }
         self.update_button();
-        for id in [2, 3] {
-            ShowWindow(
-                self.controls[id],
-                if self.configuring || (id == 2 && multiple) {
-                    SW_HIDE
-                } else {
-                    SW_SHOW
-                },
-            );
-        }
+        self.chat_button();
+        ShowWindow(
+            self.controls[2],
+            if self.configuring || (logged && multiple) {
+                SW_HIDE
+            } else {
+                SW_SHOW
+            },
+        );
+        ShowWindow(self.controls[3], if logged { SW_HIDE } else { SW_SHOW });
         ShowWindow(
             self.controls[SETTINGS_TITLE],
             if self.configuring { SW_SHOW } else { SW_HIDE },
         );
-        ShowWindow(
-            self.controls[LOGOUT],
-            if logged && !self.configuring {
-                SW_SHOW
-            } else {
-                SW_HIDE
-            },
-        );
-        for id in [JOIN, MUTE, MONITOR, GEAR, 35] {
+        for id in [JOIN, GEAR, CHAT] {
             ShowWindow(self.controls[id], if logged { SW_SHOW } else { SW_HIDE });
         }
         for id in [7, 9, 24] {
@@ -687,7 +991,18 @@ impl Ui {
                 },
             );
         }
-        for id in (26..=34).chain([OFF, MANUAL, MODE_LABEL, MIC, SPEAKER, ECHO, SYSTEM_CHECK]) {
+        for id in (26..=34).chain([
+            OFF,
+            MANUAL,
+            MODE_LABEL,
+            MIC,
+            SPEAKER,
+            ECHO,
+            SYSTEM_CHECK,
+            DISPLAY_ID,
+            MONITOR,
+            LOGOUT,
+        ]) {
             ShowWindow(
                 self.controls[id],
                 if self.configuring { SW_SHOW } else { SW_HIDE },
@@ -703,7 +1018,31 @@ impl Ui {
         }
         self.render_peers();
         InvalidateRect(self.win, null(), 1);
+        let dpi = crate::compat::dpi(self.win);
+        let px = |n: i32| n * dpi / 96;
+        let extra = if self.configuring { AUDIO_EXTRA } else { 0 };
+        if self.chat.fit_workspace(self.win, px(MAIN_W + extra)) {
+            SetWindowPos(
+                self.controls[8],
+                null_mut(),
+                0,
+                0,
+                px(WORK_INNER_W + extra),
+                px(30),
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            InvalidateRect(self.win, null(), 1);
+        }
         if logged {
+            SetWindowPos(
+                self.controls[GEAR],
+                null_mut(),
+                px(RAIL_X),
+                px(if owner { 280 } else { 334 }),
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
             self.label(
                 GEAR,
                 if self.configuring {
@@ -744,7 +1083,7 @@ impl Ui {
                 self.controls[LOGOUT],
                 (self.call.is_none() && self.owner_job.is_none()) as i32,
             );
-            if self.call.is_none() {
+            if self.call.is_none() && !self.online {
                 self.counts(None);
                 self.label(24, "进入频道后显示在线成员");
             }
@@ -765,7 +1104,7 @@ impl Ui {
                     if self.dedicated.is_some() {
                         "专属服务器 · 登录或注册新账号"
                     } else {
-                        "登录已有服务器，或粘贴邀请码注册"
+                        "登录服务器或粘贴邀请码注册"
                     }
                 },
             );
@@ -798,18 +1137,9 @@ impl Ui {
                         "密码"
                     },
                 );
-                let dpi = crate::compat::dpi(self.win);
-                SetWindowPos(
-                    self.controls[LOGIN],
-                    null_mut(),
-                    24 * dpi / 96,
-                    389 * dpi / 96,
-                    0,
-                    0,
-                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-                );
             }
         }
+        InvalidateRect(self.win, null(), 1);
     }
     unsafe fn login(&mut self, work: impl FnOnce() -> LoginResult + Send + 'static) {
         let (tx, rx) = mpsc::channel();
@@ -819,6 +1149,22 @@ impl Ui {
             let _ = tx.send(work());
         });
     }
+    unsafe fn start_voice(&mut self, a: Account, resume: bool) {
+        self.preview = None;
+        #[cfg(feature = "memory-diag")]
+        crate::memory::mark("join_requested");
+        self.call = Some(Call::start(
+            Some((a, resume)),
+            self.muted,
+            self.monitoring,
+            self.settings.levels.clone(),
+            self.settings.devices.clone(),
+        ));
+        self.display_latency(None);
+        self.label(8, "正在连接语音频道…");
+        self.label(24, "等待服务器响应");
+    }
+
     unsafe fn action(&mut self, id: usize) {
         match id {
             CHANNEL if !self.leaving && self.menus.is_none() && self.account.is_some() => {
@@ -830,14 +1176,6 @@ impl Ui {
                     let _ = tx.send(a.fetch_channels());
                 });
             }
-            PREV | NEXT if self.account.is_some() => {
-                if id == PREV {
-                    self.offset = self.offset.saturating_sub(ROWS);
-                } else if self.offset + ROWS < self.peers.len() {
-                    self.offset += ROWS;
-                }
-                self.render_peers();
-            }
             ECHO if self.configuring => {
                 self.settings
                     .levels
@@ -847,6 +1185,40 @@ impl Ui {
                 self.save();
             }
             MIC | SPEAKER if self.configuring => self.device_menu(Some(id)),
+            DISPLAY_ID if self.configuring && self.rename.is_none() && !self.local => {
+                let Some(a) = self.account.clone() else {
+                    return;
+                };
+                let font = SendMessageW(self.controls[3], WM_GETFONT, 0, 0) as usize;
+                let bold = SendMessageW(self.controls[GEAR], WM_GETFONT, 0, 0) as usize;
+                let win = self.win as usize;
+                let (tx, rx) = mpsc::channel();
+                self.rename = Some(rx);
+                // The auto-login UI thread disables the IME. A temporary dialog
+                // thread keeps Chinese input available without a resident IME.
+                thread::spawn(move || {
+                    let input = owner::edit(
+                        win as HWND,
+                        font,
+                        bold,
+                        "修改展示 ID",
+                        ["展示 ID（1–16 字，登录名不变）", "", "", ""],
+                        [a.name.clone(), String::new(), String::new(), String::new()],
+                    );
+                    let answer = input
+                        .map(|[value, ..]| {
+                            a.request("me", &serde_json::json!({"display":value}).to_string())
+                                .and_then(|v| {
+                                    v["name"]
+                                        .as_str()
+                                        .map(str::to_owned)
+                                        .ok_or_else(|| "修改失败".into())
+                                })
+                        })
+                        .transpose();
+                    let _ = tx.send(answer);
+                });
+            }
             SYSTEM_CHECK if self.account.is_some() && self.checking.is_none() => {
                 match crate::health::manual() {
                     Ok(child) => {
@@ -854,7 +1226,7 @@ impl Ui {
                         EnableWindow(self.controls[SYSTEM_CHECK], 0);
                         self.label(SYSTEM_CHECK, "检测中");
                     }
-                    Err(_) => self.label(8, "无法启动系统自检，请检查客户端文件"),
+                    Err(e) => self.label(8, &format!("无法启动系统自检 · {e}")),
                 }
             }
             GEAR if self.account.is_some() => {
@@ -874,7 +1246,9 @@ impl Ui {
                 self.gain_controls();
                 self.changed = Some(Instant::now());
             }
-            SHIELD if !self.configuring => self.manage(serde_json::json!({"action":"status"})),
+            SHIELD if self.account.as_ref().is_some_and(Account::owner) => {
+                self.manage(serde_json::json!({"action":"status"}))
+            }
             REGISTER
                 if self.account.is_none()
                     && self.owner_job.is_none()
@@ -969,7 +1343,7 @@ impl Ui {
                 );
                 self.login(move || Account::authenticate(host, name, pass, invite));
             }
-            LOGOUT if self.call.is_none() && self.owner_job.is_none() => {
+            LOGOUT if self.rename.is_none() && self.call.is_none() && self.owner_job.is_none() => {
                 self.preview = None;
                 self.monitoring = false;
                 self.tip();
@@ -987,6 +1361,29 @@ impl Ui {
                         .into())
                     });
                 }
+            }
+            CHAT if self.online && !self.leaving => {
+                if let Some(a) = &self.account {
+                    if let Err(e) = self.chat.toggle(self.win, a) {
+                        self.label(8, e)
+                    }
+                    self.chat_button();
+                }
+            }
+            chat::COMPOSE | chat::SEND | chat::OLDER | chat::LATEST
+                if self.online && !self.leaving =>
+            {
+                if let Some(a) = &self.account {
+                    self.chat.action(id, a)
+                }
+            }
+            WATCH
+                if self.online
+                    && !self.leaving
+                    && !self.local
+                    && self.screen.as_ref().is_none_or(|s| !s.publish) =>
+            {
+                self.choose_stream();
             }
             SHARE | WATCH if self.online && !self.leaving && !self.local => {
                 if let Some(s) = &self.screen {
@@ -1036,7 +1433,17 @@ impl Ui {
                         ) else {
                             return;
                         };
+                        let limits = crate::upload::LIMITS;
+                        let labels = limits
+                            .iter()
+                            .map(|&v| format!("视频总码率上限 · {}", crate::upload::label(v)))
+                            .collect::<Vec<_>>();
+                        let selected = limits.iter().position(|&v| v == a.upload_mbps).unwrap_or(0);
+                        let Some(rate) = self.choices_menu(SHARE, &labels, selected) else {
+                            return;
+                        };
                         let a = self.account.as_mut().unwrap();
+                        a.upload_mbps = limits[rate];
                         a.system_sound = crate::compat::PUBLISH.sound && sound == 0;
                         a.quality = choices[i];
                         match Remote::new(true)
@@ -1048,50 +1455,23 @@ impl Ui {
                             }
                             Err(e) => self.label(8, &format!("无法选择窗口 · {e}")),
                         }
-                    } else if let Some(host) = self.watch_target() {
-                        let Ok(worker) = Remote::new(false) else {
-                            self.label(8, "无法启动观看进程");
-                            return;
-                        };
-                        if worker.start(a, None, &self.peers, host).is_err() {
-                            self.label(8, "无法连接观看进程");
-                            return;
-                        }
-                        self.screen = Some(worker);
-                        self.label(8, "正在连接共享服务器…");
                     }
                 }
                 self.screen_controls();
             }
             JOIN if !self.leaving => {
-                if let Some(call) = &self.call {
-                    self.screen = None;
-                    self.picker = None;
-                    self.online = false;
-                    self.names = None;
-                    self.presence = None;
-                    self.live = None;
-                    self.own = None;
+                if self.call.is_some() {
+                    self.clear_channel(Sharing::Stop);
                     #[cfg(feature = "memory-diag")]
                     crate::memory::mark("leave_requested");
                     self.leaving = true;
-                    call.stop();
+                    if let Some(call) = &self.call {
+                        call.stop();
+                    }
                     self.display_latency(None);
                     self.label(8, "正在退出…");
                 } else if let Some(a) = &self.account {
-                    self.preview = None;
-                    #[cfg(feature = "memory-diag")]
-                    crate::memory::mark("join_requested");
-                    self.call = Some(Call::start(
-                        Some(a.clone()),
-                        self.muted,
-                        self.monitoring,
-                        self.settings.levels.clone(),
-                        self.settings.devices.clone(),
-                    ));
-                    self.display_latency(None);
-                    self.label(8, "正在连接语音频道…");
-                    self.label(24, "等待服务器响应");
+                    self.start_voice(a.clone(), false);
                 }
                 self.show();
                 self.tip();
@@ -1139,7 +1519,7 @@ impl Ui {
                     } else if self.call.is_some() {
                         "麦克风已开启"
                     } else {
-                        "入会时开启麦克风"
+                        "加入频道时开启麦克风"
                     },
                 );
                 self.tip();
@@ -1147,7 +1527,7 @@ impl Ui {
             SETTINGS | CLOSE_REQUEST => {
                 if id == SETTINGS || self.settings.close == Close::Ask {
                     if IsWindowVisible(self.win) == 0 {
-                        self.action(21);
+                        self.action(RESTORE_WINDOW);
                     }
                     let Some(choice) = close_dialog::choose(
                         self.win,
@@ -1160,7 +1540,7 @@ impl Ui {
                 }
                 if id == CLOSE_REQUEST {
                     match self.settings.close {
-                        Close::Tray => self.action(20),
+                        Close::Tray => self.action(HIDE_TO_TRAY),
                         Close::Exit => self.action(EXIT),
                         Close::Ask => {}
                     }
@@ -1208,16 +1588,16 @@ impl Ui {
                 self.tray_present = false;
                 self.tip();
                 if !self.tray_present && IsWindowVisible(self.win) == 0 {
-                    self.action(21);
+                    self.action(RESTORE_WINDOW);
                 }
             }
-            20 => {
+            HIDE_TO_TRAY => {
                 self.tip();
                 if self.tray_present {
                     ShowWindow(self.win, SW_HIDE);
                 }
             }
-            21 => {
+            RESTORE_WINDOW => {
                 ShowWindow(self.win, SW_RESTORE);
                 self.show();
                 SetForegroundWindow(self.win);
@@ -1247,7 +1627,7 @@ impl Ui {
         if m.is_null() {
             return;
         }
-        AppendMenuW(m, MF_STRING, 21, wide("显示窗口").as_ptr());
+        AppendMenuW(m, MF_STRING, RESTORE_WINDOW, wide("显示窗口").as_ptr());
         AppendMenuW(m, MF_SEPARATOR, 0, null());
         let flags = if self.leaving || self.account.is_none() {
             MF_GRAYED
@@ -1325,23 +1705,7 @@ impl Ui {
         }
     }
     unsafe fn choices_menu(&self, id: usize, items: &[String], selected: usize) -> Option<usize> {
-        let menu = CreatePopupMenu();
-        if menu.is_null() {
-            return None;
-        }
-        for (i, label) in items.iter().enumerate() {
-            AppendMenuW(
-                menu,
-                if i == selected { MF_CHECKED } else { MF_STRING },
-                i + 1,
-                wide(&label.replace('&', "&&")).as_ptr(),
-            );
-        }
-        let mut r = RECT::default();
-        GetWindowRect(self.controls[id], &mut r);
-        let cmd = TrackPopupMenu(menu, TPM_RETURNCMD, r.left, r.bottom, 0, self.win, null());
-        DestroyMenu(menu);
-        (cmd as usize).checked_sub(1).filter(|i| *i < items.len())
+        paint::choices(self.win, id, items, selected)
     }
     unsafe fn counts(&self, members: Option<usize>) {
         let Some(a) = &self.account else { return };
@@ -1433,7 +1797,10 @@ impl Ui {
                         .collect::<Vec<_>>();
                     if let Some(i) = self.choices_menu(CHANNEL, &labels, current) {
                         if current != i {
-                            if channels[i]["online"].as_u64() >= channels[i]["capacity"].as_u64() {
+                            if channels[i]["occupied_by_me"] != true
+                                && channels[i]["online"].as_u64()
+                                    >= channels[i]["capacity"].as_u64()
+                            {
                                 self.label(8, "频道已满");
                             } else {
                                 self.account.as_mut().unwrap().channels = channels;
@@ -1447,6 +1814,23 @@ impl Ui {
                             }
                         }
                     }
+                }
+                Err(e) => self.label(8, &e),
+                _ => (),
+            }
+        }
+        if let Some(result) = self.rename.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.rename = None;
+            match result {
+                Ok(Some(name)) => {
+                    if let Some(a) = &mut self.account {
+                        a.name.clone_from(&name);
+                    }
+                    if let Some((_, own, _)) = &mut self.own {
+                        *own = name;
+                    }
+                    self.render_peers();
+                    self.label(8, "展示 ID 已修改，登录用户名不变");
                 }
                 Err(e) => self.label(8, &e),
                 _ => (),
@@ -1474,12 +1858,43 @@ impl Ui {
                 .load(std::sync::atomic::Ordering::Relaxed),
             self.screen.is_some(),
         );
-        if let Some(id) = self.presence.as_ref().and_then(|rx| rx.try_iter().last()) {
-            let live = (id != 0).then_some(id);
-            if live != self.live {
-                self.live = live;
+        if let Some(feed) = self.presence.as_ref().and_then(|rx| rx.try_iter().last()) {
+            if let Some(feed) = feed {
+                let mut renamed = false;
+                for (id, name, _) in self.peers.iter_mut().chain(self.own.iter_mut()) {
+                    if let Some(alias) = feed.aliases.get(id).filter(|v| *v != name) {
+                        name.clone_from(alias);
+                        renamed = true;
+                    }
+                }
+                if let Some(a) = &mut self.account {
+                    if let Some(n) = feed.aliases.get(&a.id) {
+                        a.name.clone_from(n);
+                    }
+                }
+                if renamed {
+                    self.render_peers();
+                }
+                if self.chat.notice(feed.head) {
+                    self.chat_button();
+                }
+                if self.screen.as_ref().is_some_and(|s| {
+                    !s.publish && !feed.streams.iter().any(|v| v.host == s.host.get())
+                }) {
+                    self.screen = None;
+                    self.label(8, "直播已结束");
+                }
+                if self.live != feed.streams {
+                    self.live = feed.streams;
+                    self.render_peers();
+                }
+            } else if !self.live.is_empty() {
+                self.live.clear();
                 self.render_peers();
             }
+        }
+        if let Some(a) = &self.account {
+            self.chat.poll(a);
         }
         if let Some(result) = self.picker.as_ref().and_then(|(p, id)| p.poll(*id)) {
             let (worker, id) = self.picker.take().unwrap();
@@ -1491,7 +1906,9 @@ impl Ui {
                     } else {
                         "仅共享画面。"
                     };
-                    let text = format!("共享「{title}」给当前及随后加入的频道成员？\n\n{sound}");
+                    let text = format!(
+                        "共享「{title}」？服务器内所有成员均可观看（需加入语音频道）。\n\n{sound}"
+                    );
                     confirmed = MessageBoxW(
                         self.win,
                         wide(&text).as_ptr(),
@@ -1563,17 +1980,6 @@ impl Ui {
             self.save();
             self.changed = None;
         }
-        let meter = self.settings.levels.take_peak_db();
-        if meter != self.meter {
-            self.meter = meter;
-            self.label(
-                35,
-                &meter.map_or_else(
-                    || "输入电平    —".into(),
-                    |db| format!("输入电平    {db} dBFS"),
-                ),
-            );
-        }
         if let Some(rx) = &self.pending {
             let result = match rx.try_recv() {
                 Ok(x) => x,
@@ -1586,11 +1992,16 @@ impl Ui {
                     #[cfg(feature = "memory-diag")]
                     crate::memory::stage("login_response");
 
+                    if !self.local && !self.controls[21].is_null() {
+                        self.account = Some(a);
+                        self.manual_login(String::new());
+                        return;
+                    }
                     let saved = self.local || a.save();
                     #[cfg(feature = "memory-diag")]
                     crate::memory::stage("credentials_saved");
+                    self.restore_volume.fill(100);
                     self.settings.select(&a.endpoint.scope(), a.id);
-                    self.label(3, &format!("{}  ·  {}", a.name, a.host));
                     if !self.controls[21].is_null() {
                         self.label(21, &a.host);
                     }
@@ -1644,7 +2055,11 @@ impl Ui {
                     .and_then(crate::update::windows::rejoin)
                 {
                     self.muted = muted;
-                    self.action(JOIN);
+                    if let Some(a) = self.account.clone() {
+                        self.start_voice(a, true);
+                        self.show();
+                        self.tip();
+                    }
                 }
             }
             SetFocus(self.controls[if self.account.is_some() { JOIN } else { 22 }]);
@@ -1681,18 +2096,7 @@ impl Ui {
                     }
                 }
                 Notice::Status(s) => {
-                    if let Some(s) = &self.screen {
-                        s.pause();
-                        if let Some((worker, id)) = &self.picker {
-                            worker.cancel(*id);
-                        }
-                    }
-                    self.picker = None;
-                    self.online = false;
-                    self.names = None;
-                    self.presence = None;
-                    self.live = None;
-                    self.own = None;
+                    self.clear_channel(Sharing::Pause);
                     self.display_latency(None);
                     self.peers.clear();
                     self.render_peers();
@@ -1756,13 +2160,7 @@ impl Ui {
                     #[cfg(feature = "memory-diag")]
                     crate::memory::stage("channel_closed");
 
-                    self.screen = None;
-                    self.picker = None;
-                    self.online = false;
-                    self.names = None;
-                    self.presence = None;
-                    self.live = None;
-                    self.own = None;
+                    self.clear_channel(Sharing::Stop);
                     self.call = None;
                     self.display_latency(None);
                     self.peers.clear();
@@ -1770,6 +2168,7 @@ impl Ui {
                     self.monitoring = false;
                     self.leaving = false;
                     self.offset = 0;
+                    self.wheel_delta = 0;
                     if let Some(i) = self.switch.take().filter(|_| s != EXPIRED) {
                         if let Some(a) = self.account.as_mut() {
                             a.channel = i;
@@ -1796,6 +2195,7 @@ impl Ui {
     }
 }
 struct Manual {
+    signed_in: Option<Account>,
     host: String,
     reason: String,
     updates: crate::update::windows::Updates,
@@ -1803,27 +2203,39 @@ struct Manual {
     subscribed: bool,
 }
 
-pub fn run() {
-    if !matches!(
-        std::env::args().nth(1).as_deref(),
+/// Local test roles and the startup probe skip update startup and saved credentials.
+fn interactive_mode(mode: Option<&str>) -> bool {
+    !matches!(
+        mode,
         Some("--local-speaker" | "--local-listener" | "--check-startup")
-    ) {
+    )
+}
+
+/// Footer text of a local test window: its role, and that no login is saved.
+fn local_status(listener: bool) -> &'static str {
+    if listener {
+        "本机测试 · 收听端 · 不保存凭据"
+    } else {
+        "本机测试 · 发言端 · 不保存凭据"
+    }
+}
+
+pub fn run() {
+    let interactive = interactive_mode(std::env::args().nth(1).as_deref());
+    if interactive {
         crate::update::windows::startup();
     }
+    #[cfg(feature = "memory-diag")]
+    crate::memory::stage("credentials_begin");
+    let mut saved = interactive.then(Account::saved).flatten();
+    #[cfg(feature = "memory-diag")]
+    crate::memory::stage("credentials_read");
     let mut fallback = None;
-    if !matches!(
-        std::env::args().nth(1).as_deref(),
-        Some("--local-speaker" | "--local-listener" | "--check-startup")
-    ) {
-        #[cfg(feature = "memory-diag")]
-        crate::memory::stage("credentials_begin");
-        let saved = Account::saved();
-        #[cfg(feature = "memory-diag")]
-        crate::memory::stage("credentials_read");
-        if let Some(a) = saved {
-            // IME suppression lasts for the thread. Keep the original thread for
-            // interactive login after an expired session, failed restore or logout.
-            fallback = thread::spawn(move || {
+    loop {
+        // A login form gets its own short-lived input thread. A channel never
+        // inherits that thread's IME state or hidden login controls.
+        let next = thread::spawn(move || {
+            if saved.is_some() {
                 use windows_sys::Win32::{
                     System::Threading::GetCurrentThreadId, UI::Input::Ime::ImmDisableIME,
                 };
@@ -1834,20 +2246,19 @@ pub fn run() {
                 } else {
                     "ime_disable_failed"
                 });
-                let mut manual = None;
-                run_window(Some(a), &mut manual);
-                manual
-            })
-            .join()
-            .expect("voice UI");
-            if fallback.is_none() {
-                return;
+            } else {
+                #[cfg(feature = "memory-diag")]
+                crate::memory::stage("interactive_login");
             }
-        }
+            run_window(saved, &mut fallback);
+            fallback
+        })
+        .join()
+        .expect("voice UI");
+        let Some(mut handoff) = next else { return };
+        saved = handoff.signed_in.take();
+        fallback = Some(handoff);
     }
-    #[cfg(feature = "memory-diag")]
-    crate::memory::stage("interactive_login");
-    run_window(None, &mut fallback);
 }
 fn run_window(saved: Option<Account>, fallback: &mut Option<Manual>) {
     let automatic = saved.is_some();
@@ -1893,8 +2304,8 @@ fn run_window(saved: Option<Account>, fallback: &mut Option<Manual>) {
         let mut r = RECT {
             left: 0,
             top: 0,
-            right: px(408),
-            bottom: px(562),
+            right: px(MAIN_W),
+            bottom: px(MAIN_H),
         };
         AdjustWindowRect(&mut r, style, 0);
         let win = CreateWindowExW(
@@ -1931,13 +2342,13 @@ fn run_window(saved: Option<Account>, fallback: &mut Option<Manual>) {
         paint::caption(win);
         let font_px = |n: i32| (n * dpi + 48) / 96;
         let fonts = [
+            (13, 400, "Microsoft YaHei UI"),
             (14, 400, "Microsoft YaHei UI"),
-            (15, 400, "Microsoft YaHei UI"),
-            (24, 700, "Microsoft YaHei UI"),
-            (16, 700, "Microsoft YaHei UI"),
+            (20, 700, "Microsoft YaHei UI"),
             (15, 700, "Microsoft YaHei UI"),
-            (14, 700, "Microsoft YaHei UI"),
-            (14, 600, "Segoe UI"),
+            (13, 700, "Microsoft YaHei UI"),
+            (13, 600, "Microsoft YaHei UI"),
+            (13, 600, "Segoe UI"),
         ]
         .map(|(size, weight, face)| {
             CreateFontW(
@@ -1983,7 +2394,8 @@ fn run_window(saved: Option<Account>, fallback: &mut Option<Manual>) {
             diagnostic_subscribed: false,
             manual_reason: None,
             updates: crate::update::windows::Updates::start(
-                cfg!(feature = "memory-diag")
+                cfg!(test)
+                    || cfg!(feature = "memory-diag")
                     || fallback.is_some()
                     || local_name.is_some()
                     || probe,
@@ -1996,15 +2408,19 @@ fn run_window(saved: Option<Account>, fallback: &mut Option<Manual>) {
             refresh: Instant::now(),
             heartbeat: None,
             menus: None,
+            rename: None,
             names: None,
             switch: None,
             presence: None,
-            live: None,
+            live: Vec::new(),
             offset: 0,
+            wheel_delta: 0,
+            expanded: None,
+            restore_volume: [100; 256],
             latency: crate::Latency::default(),
             settings: Settings::load(local_name.unwrap_or("settings")),
             changed: None,
-            meter: None,
+            chat: Default::default(),
             tray: NOTIFYICONDATAW {
                 cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
                 hWnd: win,
@@ -2030,9 +2446,9 @@ fn run_window(saved: Option<Account>, fallback: &mut Option<Manual>) {
                 return;
             }
             let (class, flags) = match id {
-                SHIELD | CHANNEL | SHARE | WATCH | UPDATE | ECHO | MIC | SPEAKER | REGISTER
-                | LOGIN | JOIN | MUTE | MONITOR | LOGOUT | GEAR | SYSTEM_CHECK | OFF | MANUAL
-                | PREV | NEXT => ("BUTTON", WS_TABSTOP | BS_OWNERDRAW as u32),
+                CHAT | SHIELD | CHANNEL | SHARE | WATCH | UPDATE | ECHO | MIC | SPEAKER
+                | REGISTER | LOGIN | JOIN | MUTE | MONITOR | LOGOUT | GEAR | DISPLAY_ID
+                | SYSTEM_CHECK | OFF | MANUAL => ("BUTTON", WS_TABSTOP | BS_OWNERDRAW as u32),
                 INPUT | OUTPUT | THRESHOLD | FIXED => {
                     ("msctls_trackbar32", WS_TABSTOP | TBS_NOTICKS)
                 }
@@ -2042,12 +2458,17 @@ fn run_window(saved: Option<Account>, fallback: &mut Option<Manual>) {
                         | ES_AUTOHSCROLL as u32
                         | if id == 23 { ES_PASSWORD as u32 } else { 0 },
                 ),
-                x if x >= BASE && (x - BASE) % 3 == 1 => {
-                    ("msctls_trackbar32", WS_TABSTOP | TBS_NOTICKS)
-                }
+                ROSTER_SCROLL => (
+                    "msctls_trackbar32",
+                    WS_TABSTOP | TBS_NOTICKS | windows_sys::Win32::UI::Controls::TBS_VERT,
+                ),
+                PEER_SLIDER => ("msctls_trackbar32", WS_TABSTOP | TBS_NOTICKS),
                 8 => ("STATIC", 0x80),
                 29..=31 | FIXED_VALUE => ("STATIC", 0x0282),
-                x if x >= BASE && (x - BASE) % 3 == 2 => ("STATIC", 0x0282),
+                PEER_VALUE => ("STATIC", 0x0282),
+                PEER_MUTE..COUNT => ("BUTTON", WS_TABSTOP | BS_OWNERDRAW as u32),
+                1 | 24 => ("STATIC", SS_OWNERDRAW),
+                x if (BASE..PEER_SLIDER).contains(&x) => ("STATIC", SS_OWNERDRAW | SS_NOTIFY),
                 _ => ("STATIC", 0x4280),
             };
             let c = CreateWindowExW(
@@ -2071,7 +2492,10 @@ fn run_window(saved: Option<Account>, fallback: &mut Option<Manual>) {
             if matches!(id, 21..=23) {
                 SendMessageW(c, EM_SETMARGINS, 3, (px(9) * 65537) as isize);
             }
-            if id == FIXED || (id >= BASE && (id - BASE) % 3 == 1) {
+            if id == ROSTER_SCROLL {
+                SendMessageW(c, TBM_SETPAGESIZE, 0, 1);
+            }
+            if id == FIXED || id == PEER_SLIDER {
                 SendMessageW(
                     c,
                     TBM_SETRANGEMAX,
@@ -2083,9 +2507,8 @@ fn run_window(saved: Option<Account>, fallback: &mut Option<Manual>) {
                 );
                 SendMessageW(c, TBM_SETPAGESIZE, 0, if id >= BASE { 10 } else { 2 });
             }
-            if matches!(id, 1 | 9 | 24 | 35) || id >= BASE && (id - BASE).is_multiple_of(3) {
+            if matches!(id, 1 | 9 | 24) || (BASE..PEER_SLIDER).contains(&id) {
                 let aux = match id {
-                    35 => fonts[FONT_NUM] as usize,
                     24 => fonts[FONT_LABEL] as usize,
                     x if x >= BASE => fonts[FONT_LABEL] as usize,
                     _ => 0,
@@ -2094,48 +2517,242 @@ fn run_window(saved: Option<Account>, fallback: &mut Option<Manual>) {
             }
             ui.controls[id] = c;
         };
-        add(UPDATE, "立即更新并重启", 24, 16, 180, 32, FONT_BUTTON);
-        add(1, "OpenVoice", 24, 16, 180, 32, FONT_PRIMARY);
-        add(2, "登录", 24, 60, 156, 38, FONT_TITLE);
-        add(CHANNEL, "频道", 24, 62, 156, 34, FONT_BUTTON);
-        add(SHARE, "共享屏幕", 188, 62, 102, 34, FONT_BUTTON);
-        add(WATCH, "观看", 298, 62, 86, 34, FONT_BUTTON);
-        add(3, "", 24, 101, 258, 25, FONT_LABEL);
-        add(9, "", 288, 101, 96, 25, FONT_NUM);
+        // Square action rail. The account and server are not repeated in the channel view.
+        add(1, "", RAIL_X, 10, 48, 48, FONT_PRIMARY);
+        add(3, "", WORK_INNER_X, 328, WORK_INNER_W, 22, FONT_LABEL);
+        add(JOIN, "进入频道", RAIL_X, 10, 48, 48, FONT_BUTTON);
+        add(SHARE, "共享屏幕", RAIL_X, 64, 48, 48, FONT_BUTTON);
+        add(WATCH, "观看", RAIL_X, 118, 48, 48, FONT_BUTTON);
+        add(CHAT, "文字聊天", RAIL_X, 172, 48, 48, FONT_BUTTON);
+        add(UPDATE, "立即更新并重启", RAIL_X, 226, 48, 48, FONT_BUTTON);
+        add(GEAR, "音频设置", RAIL_X, 280, 48, 48, FONT_BUTTON);
+        add(SHIELD, "服主管理", RAIL_X, 334, 48, 48, FONT_BUTTON);
+        add(
+            REGISTER,
+            "粘贴邀请码",
+            WORK_INNER_X + WORK_INNER_W - 120,
+            8,
+            120,
+            30,
+            FONT_BUTTON,
+        );
+        add(
+            MONITOR,
+            "监听麦克风",
+            WORK_INNER_X + AUDIO_INNER_W - 185,
+            8,
+            75,
+            30,
+            FONT_BUTTON,
+        );
+        add(
+            LOGOUT,
+            "注销",
+            WORK_INNER_X + AUDIO_INNER_W - 48,
+            8,
+            48,
+            30,
+            FONT_BUTTON,
+        );
+        add(
+            2,
+            "登录",
+            WORK_INNER_X,
+            7,
+            WORK_INNER_W - 131,
+            32,
+            FONT_TITLE,
+        );
+        add(
+            CHANNEL,
+            "频道",
+            WORK_INNER_X,
+            7,
+            WORK_INNER_W - 90,
+            32,
+            FONT_BUTTON,
+        );
+        add(
+            9,
+            "",
+            WORK_INNER_X + WORK_INNER_W - 84,
+            11,
+            84,
+            24,
+            FONT_NUM,
+        );
+        add(
+            SETTINGS_TITLE,
+            "音频",
+            WORK_INNER_X,
+            7,
+            AUDIO_INNER_W - 237,
+            32,
+            FONT_TITLE,
+        );
+        add(
+            DISPLAY_ID,
+            "改 ID",
+            WORK_INNER_X + AUDIO_INNER_W - 235,
+            8,
+            46,
+            30,
+            FONT_BUTTON,
+        );
+        add(
+            SYSTEM_CHECK,
+            "自检",
+            WORK_INNER_X + AUDIO_INNER_W - 104,
+            8,
+            50,
+            30,
+            FONT_BUTTON,
+        );
+
+        // Login / Register workspace (right side, aligned to WORK_INNER_X)
         for (i, name) in ["服务器地址", "用户名", "密码"].into_iter().enumerate() {
-            let y = 149 + 72 * i as i32;
-            add(4 + i, name, 24, y, 360, 24, FONT_LABEL);
-            add(21 + i, "", 30, y + 37, 348, 24, FONT_INPUT);
+            let y = 62 + 68 * i as i32;
+            add(4 + i, name, WORK_INNER_X, y, WORK_INNER_W, 20, FONT_LABEL);
+            add(
+                21 + i,
+                "",
+                WORK_INNER_X + 6,
+                y + 29,
+                WORK_INNER_W - 12,
+                20,
+                FONT_INPUT,
+            );
         }
-        add(LOGIN, "登录并记住账号", 24, 389, 360, 48, FONT_PRIMARY);
-        add(REGISTER, "粘贴邀请码", 264, 62, 120, 34, FONT_BUTTON);
-        add(SYSTEM_CHECK, "自检", 320, 16, 64, 32, FONT_BUTTON);
-        add(LOGOUT, "注销", 320, 16, 64, 32, FONT_LABEL);
-        add(SHIELD, "服主管理", 210, 16, 36, 32, FONT_BUTTON);
-        add(GEAR, "音频设置", 254, 16, 58, 32, FONT_BUTTON);
-        add(SETTINGS_TITLE, "音频设置", 24, 14, 200, 38, FONT_TITLE);
-        add(MIC, "麦克风", 24, 62, 360, 36, FONT_LABEL);
-        add(SPEAKER, "扬声器", 24, 106, 360, 36, FONT_LABEL);
-        add(ECHO, "● 系统回声消除 · 开", 24, 150, 360, 34, FONT_BUTTON);
-        add(7, "频道成员", 36, 144, 192, 30, FONT_SECTION);
-        add(PREV, "上一页", 236, 145, 64, 28, FONT_LABEL);
-        add(NEXT, "下一页", 308, 145, 64, 28, FONT_LABEL);
-        add(MODE_LABEL, "增益模式", 24, 196, 78, 34, FONT_LABEL);
-        add(OFF, "关闭", 108, 196, 134, 34, FONT_BUTTON);
-        add(MANUAL, "手动", 250, 196, 134, 34, FONT_BUTTON);
-        add(FIXED_LABEL, "固定增益", 24, 241, 78, 28, FONT_LABEL);
-        add(FIXED, "固定增益", 106, 241, 204, 28, FONT_LABEL);
-        add(FIXED_VALUE, "", 314, 241, 70, 28, FONT_NUM);
+        add(
+            LOGIN,
+            "登录并记住账号",
+            WORK_INNER_X,
+            276,
+            WORK_INNER_W,
+            44,
+            FONT_PRIMARY,
+        );
+
+        // Channel roster workspace (right side)
+        add(7, "频道成员", WORK_INNER_X, 54, MEMBER_W, 24, FONT_SECTION);
+        add(
+            ROSTER_SCROLL,
+            "滚动成员列表",
+            MAIN_W - 12,
+            120,
+            12,
+            ROWS as i32 * 34,
+            FONT_LABEL,
+        );
+        add(24, "", WORK_INNER_X, 86, MEMBER_W, 32, FONT_BUTTON);
+        add(MUTE, "闭麦", MIC_X, 88, 28, 28, FONT_BUTTON);
         for i in 0..ROWS {
-            let id = BASE + i * 3;
-            let y = 215 + 57 * i as i32;
-            add(id, "", 36, y, 336, 25, FONT_BUTTON);
-            add(id + 1, "成员音量", 48, y + 25, 256, 25, FONT_LABEL);
-            add(id + 2, "", 308, y + 25, 64, 25, FONT_NUM);
+            let y = 120 + 34 * i as i32;
+            add(BASE + i, "", WORK_INNER_X, y, MEMBER_W, 34, FONT_BUTTON);
+            add(
+                PEER_MUTE + i,
+                "静音该成员",
+                MIC_X,
+                y + 3,
+                28,
+                28,
+                FONT_BUTTON,
+            );
         }
-        add(MONITOR, "监听麦克风", 266, 404, 118, 34, FONT_BUTTON);
-        add(24, "", 36, 183, 336, 28, FONT_BUTTON);
-        add(35, "输入电平    —", 24, 404, 234, 34, FONT_LABEL);
+        add(
+            PEER_SLIDER,
+            "成员音量",
+            WORK_INNER_X + 10,
+            156,
+            WORK_INNER_W - 79,
+            28,
+            FONT_LABEL,
+        );
+        add(
+            PEER_VALUE,
+            "",
+            WORK_INNER_X + WORK_INNER_W - 63,
+            156,
+            56,
+            28,
+            FONT_NUM,
+        );
+
+        // Audio settings workspace (right side)
+        add(
+            MIC,
+            "麦克风",
+            WORK_INNER_X,
+            58,
+            AUDIO_INNER_W,
+            32,
+            FONT_LABEL,
+        );
+        add(
+            SPEAKER,
+            "扬声器",
+            WORK_INNER_X,
+            96,
+            AUDIO_INNER_W,
+            32,
+            FONT_LABEL,
+        );
+        add(
+            ECHO,
+            "● 系统回声消除 · 开",
+            WORK_INNER_X,
+            134,
+            AUDIO_INNER_W,
+            32,
+            FONT_BUTTON,
+        );
+        add(
+            MODE_LABEL,
+            "增益模式",
+            WORK_INNER_X,
+            181,
+            64,
+            30,
+            FONT_LABEL,
+        );
+        let half = (AUDIO_INNER_W - 77) / 2;
+        add(OFF, "关闭", WORK_INNER_X + 71, 184, half, 24, FONT_BUTTON);
+        add(
+            MANUAL,
+            "手动",
+            WORK_INNER_X + 74 + half,
+            184,
+            half,
+            24,
+            FONT_BUTTON,
+        );
+        add(
+            FIXED_LABEL,
+            "固定增益",
+            WORK_INNER_X,
+            217,
+            64,
+            28,
+            FONT_LABEL,
+        );
+        add(
+            FIXED,
+            "固定增益",
+            WORK_INNER_X + 68,
+            217,
+            AUDIO_INNER_W - 123,
+            28,
+            FONT_LABEL,
+        );
+        add(
+            FIXED_VALUE,
+            "",
+            WORK_INNER_X + AUDIO_INNER_W - 51,
+            217,
+            51,
+            28,
+            FONT_NUM,
+        );
         for (row, (id, name)) in [
             (THRESHOLD, "输入阈值"),
             (INPUT, "输入音量"),
@@ -2144,14 +2761,37 @@ fn run_window(saved: Option<Account>, fallback: &mut Option<Manual>) {
         .into_iter()
         .enumerate()
         {
-            let y = 279 + row as i32 * 38;
-            add(id + 6, name, 24, y, 78, 28, FONT_LABEL);
-            add(id, name, 106, y, 204, 28, FONT_LABEL);
-            add(id + 3, "", 314, y, 70, 28, FONT_NUM);
+            let y = 259 + row as i32 * 32;
+            add(id + 6, name, WORK_INNER_X, y, 64, 28, FONT_LABEL);
+            add(
+                id,
+                name,
+                WORK_INNER_X + 68,
+                y,
+                AUDIO_INNER_W - 123,
+                28,
+                FONT_LABEL,
+            );
+            add(
+                id + 3,
+                "",
+                WORK_INNER_X + AUDIO_INNER_W - 51,
+                y,
+                51,
+                28,
+                FONT_NUM,
+            );
         }
-        add(JOIN, "进入频道", 24, 452, 226, 48, FONT_PRIMARY);
-        add(MUTE, "闭麦", 262, 452, 122, 48, FONT_PRIMARY);
-        add(8, "", 24, 515, 360, 44, FONT_LABEL);
+
+        add(
+            8,
+            "",
+            WORK_INNER_X,
+            FOOTER_Y + 2,
+            WORK_INNER_W,
+            30,
+            FONT_LABEL,
+        );
         for (id, value) in (INPUT..=THRESHOLD).zip(ui.settings.levels.values()) {
             let c = ui.controls[id];
             let max = if id == THRESHOLD {
@@ -2163,6 +2803,12 @@ fn run_window(saved: Option<Account>, fallback: &mut Option<Manual>) {
             SendMessageW(c, TBM_SETPAGESIZE, 0, if id == THRESHOLD { 5 } else { 10 });
             SendMessageW(c, TBM_SETPOS, 1, value as isize);
             ui.slide(id);
+        }
+        #[cfg(test)]
+        if std::env::var_os("VOICE_TEST_MEMBERS").is_some() {
+            member_controls(&mut ui);
+            DestroyWindow(win);
+            return;
         }
         if probe {
             std::process::exit(0);
@@ -2176,7 +2822,8 @@ fn run_window(saved: Option<Account>, fallback: &mut Option<Manual>) {
             ui.label(21, "127.0.0.1");
             ui.label(22, name);
             ui.label(LOGIN, "登录本机测试账号");
-            ui.label(8, "测试模式 · 不保存登录凭据");
+            ui.label(8, local_status(ui.muted));
+            // Control 1 paints only the brand mark. Its text stays for screen readers.
             ui.label(
                 1,
                 if ui.muted {
@@ -2187,20 +2834,33 @@ fn run_window(saved: Option<Account>, fallback: &mut Option<Manual>) {
             );
             EnableWindow(ui.controls[21], 0);
         } else if let Some(a) = saved {
-            #[cfg(not(feature = "memory-diag"))]
-            {
-                ui.label(8, "正在恢复登录…");
-                ui.login(move || a.restore());
+            if let Some(m) = fallback.take() {
+                ui.updates = m.updates;
+                #[cfg(feature = "memory-diag")]
+                {
+                    ui.diagnostic_subscribed = m.subscribed;
+                }
+                // Already authenticated. No second login or credential read.
+                let (tx, rx) = mpsc::channel();
+                let _ = tx.send(Ok(a));
+                ui.pending = Some(rx);
+                ui.tick();
+            } else {
+                #[cfg(not(feature = "memory-diag"))]
+                {
+                    ui.label(8, "正在恢复登录…");
+                    ui.login(move || a.restore());
+                }
+                #[cfg(feature = "memory-diag")]
+                {
+                    ui.label(8, "V3 · 正在测量窗口占用…");
+                    ui.diagnostic = Some((
+                        Instant::now() + Duration::from_secs(2),
+                        DiagnosticStep::Restore(a),
+                    ));
+                }
+                ui.label(2, "自动登录");
             }
-            #[cfg(feature = "memory-diag")]
-            {
-                ui.label(8, "V3 · 正在测量窗口占用…");
-                ui.diagnostic = Some((
-                    Instant::now() + Duration::from_secs(2),
-                    DiagnosticStep::Restore(a),
-                ));
-            }
-            ui.label(2, "自动登录");
         } else if let Some(m) = fallback.take() {
             ui.label(21, &m.host);
             ui.label(8, &m.reason);
@@ -2246,21 +2906,30 @@ fn run_window(saved: Option<Account>, fallback: &mut Option<Manual>) {
         let mut m = MSG::default();
         while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
             match m.message {
+                WM_MOUSEWHEEL if ui.chat.wheel(&m) => {}
                 WM_MOUSEWHEEL
-                    if !ui.configuring && ui.peers.len() > ROWS && {
-                        let mut point = m.pt;
-                        ScreenToClient(win, &mut point);
-                        (px(146)..px(390)).contains(&point.y)
-                    } =>
+                    if !ui.configuring
+                        && ui.peers.len() > ROWS
+                        && WindowFromPoint(m.pt) != ui.controls[PEER_SLIDER]
+                        && {
+                            let mut point = m.pt;
+                            ScreenToClient(win, &mut point);
+                            (px(WORK_X)..px(MAIN_W)).contains(&point.x)
+                                && (px(HEADER_H)..px(FOOTER_Y)).contains(&point.y)
+                        } =>
                 {
-                    ui.action(if (m.wParam >> 16) as i16 > 0 {
-                        PREV
-                    } else {
-                        NEXT
-                    })
+                    ui.scroll_wheel((m.wParam >> 16) as i16)
                 }
                 WM_KEYDOWN if m.wParam == 27 && ui.configuring => ui.action(GEAR),
-                ACTION => ui.action(m.wParam),
+                ACTION if m.lParam == 0 || ui.chat.accept(m.wParam, m.lParam) => {
+                    ui.action(m.wParam)
+                }
+                TOGGLE_PEER => ui.toggle_peer(m.wParam, m.lParam as u32),
+                MEMBER_MENU => ui.member_menu(m.wParam, m.lParam as u32),
+                WM_KEYDOWN if m.wParam == 27 && ui.expanded.is_some() => {
+                    ui.expanded = None;
+                    ui.render_peers();
+                }
                 SLIDE => ui.slide(m.wParam),
                 WM_TIMER if m.hwnd == win => ui.tick(),
                 TRAY => {
@@ -2318,6 +2987,7 @@ fn run_window(saved: Option<Account>, fallback: &mut Option<Manual>) {
         }
         if let Some(reason) = ui.manual_reason.take() {
             *fallback = Some(Manual {
+                signed_in: if automatic { None } else { ui.account.take() },
                 host,
                 reason,
                 updates: ui.updates,
@@ -2338,4 +3008,344 @@ fn run_window(saved: Option<Account>, fallback: &mut Option<Manual>) {
             DeleteObject(f);
         }
     }
+}
+
+#[cfg(test)]
+static MEMBER_CONTROLS_DONE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+// Opens real windows on the interactive desktop. Run explicitly with:
+//   VOICE_TEST_MEMBERS=1 cargo test member_volume_controls -- --ignored
+#[test]
+#[ignore = "needs an interactive Win32 desktop and VOICE_TEST_MEMBERS=1"]
+fn member_volume_controls() {
+    assert!(
+        std::env::var_os("VOICE_TEST_MEMBERS").is_some(),
+        "set VOICE_TEST_MEMBERS=1, otherwise run_window starts the full client"
+    );
+    run_window(None, &mut None);
+    assert!(
+        MEMBER_CONTROLS_DONE.load(std::sync::atomic::Ordering::Relaxed),
+        "member control checks did not run"
+    );
+}
+
+#[test]
+fn command_line_modes() {
+    for mode in ["--local-speaker", "--local-listener", "--check-startup"] {
+        assert!(!interactive_mode(Some(mode)), "{mode}");
+    }
+    for mode in [None, Some(""), Some("--unknown")] {
+        assert!(interactive_mode(mode), "{mode:?}");
+    }
+}
+
+#[test]
+fn local_status_names_role_and_storage() {
+    for (listener, role) in [(true, "收听端"), (false, "发言端")] {
+        let s = local_status(listener);
+        assert!(s.contains(role) && s.contains("不保存"), "{s}");
+    }
+}
+
+#[test]
+fn tray_actions_are_not_control_ids() {
+    assert_ne!(HIDE_TO_TRAY, RESTORE_WINDOW);
+    for id in [HIDE_TO_TRAY, RESTORE_WINDOW] {
+        // Above every main-window child id, and still a valid menu id.
+        assert!(id > chat::SCROLL, "{id}");
+        assert!(id <= u16::MAX as usize, "{id}");
+    }
+}
+
+#[cfg(test)]
+unsafe fn member_controls(ui: &mut Ui) {
+    let a = Account::for_screen(crate::screen_ipc::Login {
+        host: format!("127.0.0.1:47443#{}", "ab".repeat(32)),
+        id: 12,
+        token: "dd".repeat(32),
+        channel: 0,
+        quality: [72, 30],
+        sound: true,
+        upload_mbps: 0,
+    })
+    .unwrap();
+    ui.account = Some(a);
+    ui.settings.select("test.invalid", 12);
+    ui.online = true;
+    ui.own = Some((12, "我".into(), false));
+    ui.peers = (1..=10).map(|n| (n, format!("用户{n}"), n == 2)).collect();
+    ui.show();
+    ui.render_peers();
+    assert!(text(ui.controls[24]).contains("在线"));
+    ShowWindow(ui.win, SW_SHOW);
+    // Alt toggles keyboard cues. Both normal repaint and a device-context
+    // repaint must still draw the member status markers.
+    let markers = [
+        (ui.controls[24], 12, paint::LIVE),
+        (ui.controls[BASE], 12, paint::LIVE),
+    ];
+    for action in [UIS_SET, UIS_CLEAR, UIS_SET, UIS_CLEAR] {
+        SendMessageW(
+            ui.win,
+            WM_CHANGEUISTATE,
+            (action | UISF_HIDEACCEL << 16) as _,
+            0,
+        );
+        for (h, x, expected) in markers {
+            let mut r = RECT::default();
+            GetClientRect(h, &mut r);
+            UpdateWindow(h);
+            let x = x * crate::compat::dpi(h) / 96;
+            let y = r.bottom / 2;
+            let dc = GetDC(h);
+            let visible = GetPixel(dc, x, y);
+            let mem = CreateCompatibleDC(dc);
+            let bitmap = CreateCompatibleBitmap(dc, r.right, r.bottom);
+            let old = SelectObject(mem, bitmap);
+            SendMessageW(h, WM_PRINTCLIENT, mem as _, PRF_CLIENT as _);
+            let printed = GetPixel(mem, x, y);
+            SelectObject(mem, old);
+            DeleteObject(bitmap);
+            DeleteDC(mem);
+            ReleaseDC(h, dc);
+            assert_eq!(
+                visible,
+                expected,
+                "Alt repaint lost marker on {}",
+                GetDlgCtrlID(h)
+            );
+            assert_eq!(
+                printed,
+                expected,
+                "alternate paint lost marker on {}",
+                GetDlgCtrlID(h)
+            );
+        }
+    }
+    // A synchronous plain STATIC paint would erase the green dot until WM_PAINT.
+    for id in [24, BASE] {
+        let h = ui.controls[id];
+        let original = text(h);
+        let mut r = RECT::default();
+        GetClientRect(h, &mut r);
+        ui.label(id, "新昵称  ·  在线");
+        let dc = GetDC(h);
+        let marker = GetPixel(dc, 12 * crate::compat::dpi(h) / 96, r.bottom / 2);
+        ReleaseDC(h, dc);
+        assert_eq!(marker, paint::LIVE, "member text update erased marker {id}");
+        assert_eq!(text(h), "新昵称  ·  在线");
+        ui.label(id, &original);
+        UpdateWindow(h);
+    }
+    let bar = ui.controls[PEER_SLIDER];
+    let mic = ui.controls[PEER_MUTE + 1];
+    assert_ne!(IsWindowVisible(mic), 0);
+    let mut r = RECT::default();
+    GetWindowRect(ui.controls[JOIN], &mut r);
+    assert_eq!(r.right - r.left, r.bottom - r.top);
+    assert_eq!(IsWindowVisible(ui.controls[MONITOR]), 0);
+    assert_eq!(IsWindowVisible(ui.controls[LOGOUT]), 0);
+    for id in [1, 3] {
+        assert_eq!(IsWindowVisible(ui.controls[id]), 0);
+    }
+    SendMessageW(ui.controls[MUTE], BM_CLICK, 0, 0);
+    let mut action = MSG::default();
+    assert_ne!(
+        PeekMessageW(&mut action, ui.win, ACTION, ACTION, PM_REMOVE),
+        0
+    );
+    assert_eq!(action.wParam, MUTE);
+    ui.action(action.wParam);
+    assert!(ui.muted);
+    assert!(text(ui.controls[24]).ends_with("闭麦"));
+    ui.action(MUTE);
+    assert!(!ui.muted);
+    ui.toggle_peer(PEER_MUTE + 1, 2);
+    assert_eq!(ui.settings.levels.peer(2).unwrap().percent(), 0);
+    assert_eq!(IsWindowVisible(bar), 0);
+    ui.toggle_peer(PEER_MUTE + 1, 2);
+    assert_eq!(IsWindowVisible(bar), 0);
+    let click = |ui: &mut Ui, row: usize| {
+        let h = ui.controls[BASE + row];
+        assert_ne!(SendMessageW(h, WM_NCHITTEST, 0, 0), HTTRANSPARENT as isize);
+        SendMessageW(h, WM_RBUTTONUP, 0, 0);
+        let mut msg = MSG::default();
+        assert_ne!(
+            PeekMessageW(&mut msg, ui.win, MEMBER_MENU, MEMBER_MENU, PM_REMOVE),
+            0
+        );
+        ui.member_menu(msg.wParam, msg.lParam as u32);
+    };
+    click(ui, 1);
+    assert_ne!(IsWindowVisible(bar), 0);
+    assert_ne!(IsWindowVisible(mic), 0);
+    let bounds = |h| {
+        let mut r = RECT::default();
+        GetWindowRect(h, &mut r);
+        r
+    };
+    assert!(bounds(mic).left >= bounds(ui.controls[BASE + 1]).right);
+    assert!(bounds(bar).top >= bounds(ui.controls[BASE + 1]).bottom);
+    assert!(bounds(bar).bottom <= bounds(ui.controls[BASE + 2]).top);
+    SendMessageW(bar, TBM_SETPOS, 1, 167);
+    ui.slide(PEER_SLIDER);
+    ui.toggle_peer(PEER_MUTE, 1);
+    assert_eq!(text(ui.controls[PEER_VALUE]), "167%");
+    ui.toggle_peer(PEER_MUTE, 1);
+    SendMessageW(mic, BM_CLICK, 0, 0);
+    let mut e = MSG::default();
+    assert_ne!(
+        PeekMessageW(&mut e, ui.win, TOGGLE_PEER, TOGGLE_PEER, PM_REMOVE),
+        0
+    );
+    assert_eq!(e.wParam, PEER_MUTE + 1);
+    ui.toggle_peer(e.wParam, e.lParam as u32);
+    assert_eq!(text(ui.controls[PEER_VALUE]), "0%");
+    assert_eq!(ui.settings.levels.peer(2).unwrap().percent(), 0);
+    assert_eq!(ui.settings.levels.peer(1).unwrap().percent(), 100);
+    assert!(!ui.muted);
+    click(ui, 0);
+    assert_eq!(text(ui.controls[PEER_VALUE]), "100%");
+    click(ui, 1);
+    ui.toggle_peer(PEER_MUTE + 1, 2);
+    assert_eq!(ui.settings.levels.peer(2).unwrap().percent(), 167);
+    click(ui, 1);
+    assert_eq!(IsWindowVisible(bar), 0);
+    click(ui, 3);
+    assert!(bounds(bar).bottom < bounds(ui.controls[8]).top);
+    let scroll = ui.controls[ROSTER_SCROLL];
+    assert_ne!(IsWindowVisible(scroll), 0);
+    let own_y = bounds(ui.controls[MUTE]).top;
+    ui.scroll_wheel(-60);
+    assert_eq!(ui.offset, 0);
+    ui.scroll_wheel(-60);
+    assert_eq!(ui.offset, 1);
+    assert!(text(ui.controls[BASE]).contains("用户2"));
+    assert_eq!(bounds(ui.controls[MUTE]).top, own_y);
+    ui.scroll_wheel(-1200);
+    assert_eq!(ui.offset, 5);
+    ui.scroll_wheel(120);
+    assert_eq!(ui.offset, 4);
+    SendMessageW(scroll, TBM_SETPOS, 1, 3);
+    ui.slide(ROSTER_SCROLL);
+    assert_eq!(ui.offset, 3);
+    assert!(text(ui.controls[BASE]).contains("用户4"));
+    ui.scroll_wheel(-120);
+    assert_eq!(IsWindowVisible(bar), 0);
+    ui.toggle_peer(PEER_MUTE, 1);
+    assert_eq!(ui.settings.levels.peer(5).unwrap().percent(), 100);
+    ui.member_menu(BASE, 1);
+    assert!(ui.expanded.is_none());
+    click(ui, ROWS - 1);
+    assert!(bounds(bar).bottom < bounds(ui.controls[8]).top);
+    ui.peers.truncate(ROWS);
+    ui.render_peers();
+    assert_eq!(ui.offset, 0);
+    assert_eq!(IsWindowVisible(scroll), 0);
+    ui.peers.clear();
+    ui.render_peers();
+    assert_eq!(IsWindowVisible(bar), 0);
+    assert_eq!(IsWindowVisible(ui.controls[PEER_MUTE]), 0);
+    // A synchronous STATIC repaint would briefly show plain text before
+    // WM_PAINT. Until then the previous complete reading must stay visible.
+    let latency = ui.controls[9];
+    let mut area = RECT::default();
+    GetClientRect(latency, &mut area);
+    let dc = GetDC(latency);
+    let pixels = || {
+        (0..area.bottom)
+            .flat_map(|y| (0..area.right).map(move |x| GetPixel(dc, x, y)))
+            .collect::<Vec<_>>()
+    };
+    UpdateWindow(latency);
+    let mut last = pixels();
+    for reading in ["9 ms", "123 ms", "17 ms", ""] {
+        ui.label(9, reading);
+        assert_eq!(text(latency), reading);
+        assert!(pixels() == last, "unexpected intermediate latency repaint");
+        UpdateWindow(latency);
+        let next = pixels();
+        assert!(next != last);
+        assert!(next.iter().all(|c| c & 255 < 180), "white latency text");
+        assert_eq!(next.contains(&paint::LIVE), !reading.is_empty());
+        ui.label(9, reading);
+        assert_eq!(GetUpdateRect(latency, null_mut(), 0), 0);
+        last = next;
+    }
+    ReleaseDC(latency, dc);
+    let channel_rect = bounds(ui.win);
+    let rail = bounds(ui.controls[GEAR]);
+    let extra = AUDIO_EXTRA * crate::compat::dpi(ui.win) / 96;
+    ui.configuring = true;
+    ui.show();
+    for id in [MIC, SPEAKER, INPUT, OUTPUT, THRESHOLD] {
+        assert_eq!(
+            GetUpdateRect(ui.controls[id], null_mut(), 0),
+            0,
+            "unfinished audio control {id}"
+        );
+    }
+    for id in [MONITOR, SYSTEM_CHECK, LOGOUT] {
+        assert_ne!(IsWindowVisible(ui.controls[id]), 0);
+    }
+    assert!(bounds(ui.controls[SYSTEM_CHECK]).right <= bounds(ui.controls[LOGOUT]).left);
+    assert_eq!(IsWindowVisible(ui.controls[MUTE]), 0);
+    ui.show();
+    let audio_rect = bounds(ui.win);
+    assert_eq!(audio_rect.left, channel_rect.left);
+    assert_eq!(audio_rect.right, channel_rect.right + extra);
+    assert_eq!(audio_rect.bottom, channel_rect.bottom);
+    assert_eq!(bounds(ui.controls[GEAR]).left, rail.left);
+    assert!(bounds(ui.controls[MIC]).right > channel_rect.right);
+    assert!(bounds(ui.controls[LOGOUT]).right <= audio_rect.right);
+    ui.action(GEAR);
+    assert_eq!(bounds(ui.win).right, channel_rect.right);
+    assert!(bounds(ui.controls[8]).right <= channel_rect.right);
+    for id in [MUTE, SHARE, CHAT, JOIN] {
+        assert_eq!(
+            GetUpdateRect(ui.controls[id], null_mut(), 0),
+            0,
+            "unfinished channel control {id}"
+        );
+    }
+    ShowWindow(ui.win, SW_HIDE);
+    for audio in [true, false] {
+        ui.configuring = audio;
+        ui.show();
+        assert_eq!(IsWindowVisible(ui.win), 0, "must stay in tray");
+    }
+    // Reconnecting and leaving clear the same channel state.
+    for sharing in [Sharing::Pause, Sharing::Stop] {
+        ui.online = true;
+        ui.own = Some((12, "我".into(), false));
+        ui.clear_channel(sharing);
+        assert!(!ui.online, "{sharing:?}");
+        assert!(ui.own.is_none() && ui.live.is_empty(), "{sharing:?}");
+        assert!(ui.names.is_none() && ui.presence.is_none(), "{sharing:?}");
+        assert!(ui.screen.is_none() && ui.picker.is_none(), "{sharing:?}");
+    }
+    // Tray actions share the ACTION queue but never name a child control.
+    for id in [HIDE_TO_TRAY, RESTORE_WINDOW] {
+        assert!(GetDlgItem(ui.win, id as i32).is_null(), "tray action {id}");
+    }
+    let mut stale = MSG::default();
+    while PeekMessageW(&mut stale, ui.win, ACTION, ACTION, PM_REMOVE) != 0 {}
+    SendMessageW(ui.win, WM_SIZE, SIZE_MINIMIZED as usize, 0);
+    let mut hide = MSG::default();
+    assert_ne!(
+        PeekMessageW(&mut hide, ui.win, ACTION, ACTION, PM_REMOVE),
+        0
+    );
+    assert_eq!(hide.wParam, HIDE_TO_TRAY);
+    SendMessageW(ui.win, TRAY, 0, WM_LBUTTONUP as isize);
+    let mut restore = MSG::default();
+    assert_ne!(
+        PeekMessageW(&mut restore, ui.win, ACTION, ACTION, PM_REMOVE),
+        0
+    );
+    assert_eq!(restore.wParam, RESTORE_WINDOW);
+    ui.action(restore.wParam);
+    assert_ne!(IsWindowVisible(ui.win), 0, "tray click restores the window");
+    MEMBER_CONTROLS_DONE.store(true, std::sync::atomic::Ordering::Relaxed);
 }

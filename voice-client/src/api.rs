@@ -18,18 +18,18 @@ use voice_client::{
 use voice_server::Key;
 use windows_sys::Win32::{Security::Credentials::*, UI::WindowsAndMessaging::*};
 pub fn dedicated() -> Option<voice_client::dedicated::Dedicated> {
-    let path = std::env::current_exe().ok()?;
+    let path = crate::image::Image::open().ok()?.path;
     voice_client::dedicated::parse(path.file_name()?.to_str()?)
 }
 fn last_server() -> Option<std::path::PathBuf> {
     use sha2::{Digest, Sha256};
     let root = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("OpenVoice");
-    let path = std::env::current_exe().ok()?;
+    let path = crate::image::Image::open().ok()?.path;
     let name = path.file_name()?.to_str()?;
     if name.eq_ignore_ascii_case("voice-client.exe") {
         return Some(root.join("last-server"));
     }
-    let scope = dedicated()
+    let scope = voice_client::dedicated::parse(name)
         .map(|p| p.endpoint.scope())
         .unwrap_or_else(|| name.to_owned());
     Some(root.join(format!("last-{:x}", Sha256::digest(scope))))
@@ -49,6 +49,7 @@ pub struct Account {
     pub channel: usize,
     pub channels: Vec<Value>,
     pub system_sound: bool,
+    pub upload_mbps: u8,
     pub quality: [u8; 2],
 }
 fn trust_path(addr: &str) -> Option<std::path::PathBuf> {
@@ -68,6 +69,7 @@ impl Account {
             channel: self.channel,
             quality: self.quality,
             sound: self.system_sound,
+            upload_mbps: self.upload_mbps,
         }
     }
     pub fn for_screen(login: crate::screen_ipc::Login) -> Result<Self, String> {
@@ -88,6 +90,7 @@ impl Account {
             channel: login.channel,
             channels: vec![],
             system_sound: login.sound,
+            upload_mbps: login.upload_mbps,
             quality: login.quality,
         })
     }
@@ -194,6 +197,7 @@ impl Account {
             channel: 0,
             channels: vec![],
             system_sound: true,
+            upload_mbps: 0,
             quality: [72, 30],
         };
         a.identity(&v)?;
@@ -218,8 +222,8 @@ impl Account {
         self.channels = self.fetch_channels()?;
         Ok(())
     }
-    pub fn grant(&self) -> Result<(Key, Names), String> {
-        let v = self.request("voice", "")?;
+    pub fn grant(&self, resume: bool) -> Result<(Key, Names), String> {
+        let v = self.request("voice", &json!({"resume":resume}).to_string())?;
         if v["id"] != self.id || v["protocol"] != "VSR1" {
             return Err(BAD.into());
         }
@@ -302,6 +306,7 @@ impl Account {
             channel: 0,
             channels: vec![],
             system_sound: true,
+            upload_mbps: 0,
             quality: [72, 30],
             host,
             token,
@@ -452,4 +457,20 @@ impl ScreenSocket {
     pub fn shutdown(&self) {
         let _ = self.0.lock().unwrap().close(None);
     }
+}
+
+#[cfg(test)]
+pub(crate) fn check_renamed_export() {
+    use voice_client::dedicated::{export, filename};
+    let (ep, _) = Endpoint::parse(&format!("192.168.10.20:47443#{}", "12".repeat(32))).unwrap();
+    let name = filename(&ep, &"af".repeat(32)).unwrap();
+    let source = crate::image::Image::open().unwrap();
+    let dir = source.path.parent().unwrap();
+    export(&source.path, dir, &name).unwrap();
+    let out = dir.join(name);
+    assert_eq!(
+        std::fs::read(&out).unwrap(),
+        std::fs::read(source.path).unwrap()
+    );
+    std::fs::remove_file(out).unwrap();
 }

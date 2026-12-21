@@ -1,4 +1,4 @@
-# OpenVoice 0.4.1
+# OpenVoice 0.4.8
 
 Copyright 2026 OpenVoice contributors
 

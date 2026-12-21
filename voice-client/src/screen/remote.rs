@@ -20,6 +20,7 @@ use windows_sys::Win32::{
 type Picked = (u64, Result<Option<String>, ()>);
 pub struct Remote {
     pub publish: bool,
+    pub host: Cell<u32>,
     pub status: Receiver<String>,
     pub done: Receiver<Result<(), String>>,
     picks: Receiver<Picked>,
@@ -54,11 +55,11 @@ fn job(child: &Child) -> io::Result<OwnedHandle> {
 
 impl Remote {
     pub fn new(publish: bool) -> io::Result<Rc<Self>> {
-        let mut child = super::worker_command()?
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()?;
+        let mut child = crate::image::spawn("--screen-worker", |cmd| {
+            cmd.stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+        })?;
         let guard = match job(&child) {
             Ok(h) => h,
             Err(e) => {
@@ -101,6 +102,7 @@ impl Remote {
         })?;
         let worker = Rc::new(Self {
             publish,
+            host: Cell::new(0),
             status,
             done,
             picks,
@@ -179,6 +181,7 @@ impl Remote {
             peers: ids(peers),
             volume: super::VOLUME.percent(),
         })?;
+        self.host.set(host);
         self.active.set(true);
         super::worker_mark(if self.publish {
             "cast_start"

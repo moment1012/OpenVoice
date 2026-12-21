@@ -1,6 +1,8 @@
 //! Only version, size and digest are signed. The destination is always the running executable.
 #[cfg(windows)]
 mod swap;
+#[cfg(windows)]
+const CLEANUP: &str = "OpenVoice-cleanup.pending";
 use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
 use std::{
@@ -142,6 +144,7 @@ fn stage(dir: &Path, release: &Release, body: impl Read) -> io::Result<fs::File>
     Ok(file)
 }
 // Keep the working program in place until the final same-directory rename.
+#[cfg(test)]
 fn replace(
     target: &Path,
     previous: [u8; 32],
@@ -317,8 +320,8 @@ pub mod windows {
                 }
                 cmd.spawn().map(|_| ())
             });
-            if result.is_err() {
-                warn();
+            if let Err(e) = result {
+                warn(e);
                 return false;
             }
             self.restart = true;
@@ -348,17 +351,20 @@ pub mod windows {
             }
             self.poll();
             if let Some(Download(release, mut data)) = self.ready.take() {
-                if swap::install(&release, &mut data, |_| Ok(())).is_err() {
-                    warn();
+                if let Err(e) = swap::install(&release, &mut data, |_| Ok(())) {
+                    warn(e);
                 }
             }
         }
     }
-    fn warn() {
+    fn warn(error: io::Error) {
         unsafe {
             MessageBoxW(
                 std::ptr::null_mut(),
-                crate::wide("更新未完成，请检查安装目录是否可写并重新启动客户端。").as_ptr(),
+                crate::wide(&format!(
+                    "更新未完成 · {error}\n请检查客户端文件及安装目录的写入权限。"
+                ))
+                .as_ptr(),
                 crate::wide("OpenVoice").as_ptr(),
                 MB_ICONWARNING,
             );
@@ -412,8 +418,10 @@ pub mod windows {
                 }
             }
             env::remove_var(RESUME);
+            let _ = swap::cleanup();
+        } else if swap::pending().is_some_and(|p| p.is_file()) {
+            let _ = swap::cleanup();
         }
-        let _ = swap::init();
     }
     pub(super) fn probe(path: &Path) -> bool {
         let Ok(mut child) = Command::new(path).arg("--check-startup").spawn() else {
@@ -436,11 +444,7 @@ pub mod windows {
             Foundation::{CloseHandle, WAIT_OBJECT_0},
             System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE},
         };
-        let helper = env::current_exe()?;
         let bad = || io::Error::other("invalid installer arguments");
-        if helper.file_name().is_none_or(|n| n != HELPER) {
-            return Err(bad());
-        }
         let previous = env::args()
             .nth(2)
             .and_then(|s| voice_client::key(&s))
@@ -464,15 +468,26 @@ pub mod windows {
             Err(env::VarError::NotPresent) => CLIENT.into(),
             _ => return Err(bad()),
         };
+        let image = crate::image::Image::open()?;
+        let helper = image.path;
+        if helper.file_name().is_none_or(|n| n != HELPER) {
+            return Err(bad());
+        }
         let target = helper.with_file_name(name);
-        let data = fs::File::open(&helper)?;
-        replace(&target, previous, data, probe)?;
-        let _ = swap::retire_legacy(&helper, &target);
-        // Older clients do not pass a mode and expect a normal exit.
-        if env::args().nth(4).as_deref() == Some("--restart") {
-            Command::new(target)
-                .env_remove("OPEN_VOICE_INSTALL_NAME")
-                .spawn()?;
+        let data = image.file;
+        swap::legacy(&target, previous, data, |target| {
+            // Older clients do not pass a mode and expect a normal exit.
+            if env::args().nth(4).as_deref() == Some("--restart") {
+                Command::new(target)
+                    .env_remove("OPEN_VOICE_INSTALL_NAME")
+                    .spawn()?;
+            }
+            Ok(())
+        })?;
+        let helper_now = crate::image::Image::open()?;
+        if helper_now.path == helper {
+            drop(helper_now);
+            let _ = swap::retire_legacy(&helper, &target);
         }
         Ok(())
     }
@@ -486,6 +501,7 @@ pub mod windows {
             channel: 0,
             quality: [72, 30],
             sound: true,
+            upload_mbps: 0,
         })
         .unwrap();
         a.channels = vec![
@@ -514,8 +530,8 @@ pub mod windows {
         if env::args().nth(1).as_deref() != Some("--install") {
             return false;
         }
-        if install().is_err() {
-            warn();
+        if let Err(e) = install() {
+            warn(e);
         }
         true
     }

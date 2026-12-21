@@ -14,6 +14,7 @@ pub struct Login {
     pub host: String,
     pub quality: [u8; 2],
     pub sound: bool,
+    pub upload_mbps: u8,
 }
 #[derive(Serialize, Deserialize)]
 pub enum Command {
@@ -121,6 +122,7 @@ mod tests {
                 ),
                 (7, [108, 60], true, 90, Some(10), 0)
             );
+            assert_eq!(login.upload_mbps, 8);
             assert_eq!(peers, [7, 9]);
             assert!(matches!(receive(&mut input), Ok(Command::Pause(true))));
             assert!(matches!(receive(&mut input),Ok(Command::Roster(v)) if v==[7]));
@@ -151,6 +153,7 @@ mod tests {
             host: "local".into(),
             quality: [108, 60],
             sound: true,
+            upload_mbps: 8,
         };
         for cmd in [
             Command::Init(std::process::id()),

@@ -34,9 +34,11 @@ pub fn users(data: &serde_json::Value) -> Names {
         })
         .collect()
 }
+#[cfg(not(target_os = "ios"))]
 mod b4;
 #[cfg(all(feature = "memory-diag", windows))]
 pub use b4::model_mapping;
+#[cfg(not(target_os = "ios"))]
 pub use b4::{Denoiser, LOOKAHEAD_FRAMES};
 
 #[derive(Default)]

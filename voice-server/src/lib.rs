@@ -9,6 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub mod chat_wire;
 mod opus_wire;
 pub use opus_wire::*;
 pub type Key = [u8; 32];

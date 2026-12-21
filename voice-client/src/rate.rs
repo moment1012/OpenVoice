@@ -40,7 +40,7 @@ impl Control {
             }
             _ => kbps,
         }
-        .clamp(2000, 12000);
+        .clamp(2000, voice_server::screen::MAX_VIDEO_KBPS);
         (next != kbps).then_some(next)
     }
 }
@@ -58,12 +58,12 @@ mod tests {
         for i in 11..=12 {
             assert_eq!(c.observe(i * 2000, 1, rate), None)
         }
-        for i in 13..=80 {
+        for i in 13..=125 {
             rate = c.observe(i * 2000, 1, rate).unwrap_or(rate)
         }
-        assert_eq!(rate, 12000);
-        assert_eq!(c.observe(162000, 0, rate), None);
-        assert_eq!(c.observe(164000, 2, rate), Some(10200));
+        assert_eq!(rate, 20000);
+        assert_eq!(c.observe(252000, 0, rate), None);
+        assert_eq!(c.observe(254000, 2, rate), Some(17000));
     }
     #[test]
     fn measured_loss() {
